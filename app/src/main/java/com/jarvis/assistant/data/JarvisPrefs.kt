@@ -42,6 +42,16 @@ class JarvisPrefs(context: Context) {
             securePrefs.edit().putString(KEY_API_KEY, value.trim()).apply()
         }
 
+    var modelName: String
+        get() {
+            val saved = normalizeModelId(prefs.getString(KEY_MODEL_NAME, DEFAULT_MODEL_NAME).orEmpty())
+            return saved.ifBlank { DEFAULT_MODEL_NAME }
+        }
+        set(value) {
+            val clean = normalizeModelId(value)
+            prefs.edit().putString(KEY_MODEL_NAME, clean.ifBlank { DEFAULT_MODEL_NAME }).apply()
+        }
+
     var languageTag: String
         get() = prefs.getString(KEY_LANGUAGE, LANG_HI_IN) ?: LANG_HI_IN
         set(value) {
@@ -126,11 +136,32 @@ class JarvisPrefs(context: Context) {
         private const val PREFS_NAME = "jarvis_prefs"
 
         private const val KEY_API_KEY = "gemini_api_key"
+        private const val KEY_MODEL_NAME = "gemini_model_name"
         private const val KEY_LANGUAGE = "speech_language"
         private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
         private const val KEY_NOTES_JSON = "saved_notes_json"
 
+        const val DEFAULT_MODEL_NAME = "gemini-2.5-flash"
         const val LANG_HI_IN = "hi-IN"
         const val LANG_EN_IN = "en-IN"
+
+        /**
+         * Strips whitespace, leading slashes, duplicate `models/` prefixes,
+         * and any accidental `:generateContent` suffix.
+         */
+        fun normalizeModelId(raw: String): String {
+            var clean = raw.trim()
+            while (clean.startsWith("/")) {
+                clean = clean.removePrefix("/").trim()
+            }
+            while (clean.startsWith("models/", ignoreCase = true)) {
+                clean = clean.substring("models/".length).trim()
+            }
+            val colonIdx = clean.indexOf(':')
+            if (colonIdx > 0) {
+                clean = clean.substring(0, colonIdx).trim()
+            }
+            return clean
+        }
     }
 }

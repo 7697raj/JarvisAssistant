@@ -104,6 +104,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         setupClicks()
         updateNotesBadge()
         updateChips()
+        updateSystemLine()
 
         // Ensure background wake-word service matches saved preference
         if (prefs.wakeWordEnabled && hasRecordAudioPermission() && !WakeWordService.isRunning) {
@@ -127,6 +128,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         updateNotesBadge()
         updateChips()
+        updateSystemLine()
     }
 
     override fun onPause() {
@@ -438,19 +440,30 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun processUserCommand(userText: String) {
-        updateHudState(HudState.THINKING, "GEMINI-2.5")
+        val configuredModel = prefs.modelName
+        updateHudState(HudState.THINKING, configuredModel.uppercase())
         setSubtitle("सोच रहा हूँ सर…", "YOU: $userText")
 
         lifecycleScope.launch {
             val result = geminiClient.askJarvis(
                 apiKey = prefs.apiKey,
+                modelName = configuredModel,
                 userText = userText,
                 savedNotesSummary = prefs.formatNotesForPrompt(),
                 languageTag = prefs.languageTag
             )
 
-            result.onSuccess { jarvisResponse ->
-                val actionOutcome = actionExecutor.execute(jarvisResponse)
+            result.onSuccess { callResult ->
+                if (callResult.autoSwitchedFrom != null) {
+                    prefs.modelName = callResult.usedModel
+                    updateSystemLine()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Auto-switched model: ${callResult.autoSwitchedFrom} → ${callResult.usedModel}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                val actionOutcome = actionExecutor.execute(callResult.response)
                 if (actionOutcome.notesChanged) {
                     updateNotesBadge()
                 }
@@ -571,6 +584,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         binding.tvNotesBadge.text = if (count > 0) "NOTES ($count)" else getString(R.string.btn_notes)
     }
 
+    private fun updateSystemLine() {
+        binding.tvSystemLine.text = "MK-VII  •  ${prefs.modelName.uppercase()}"
+    }
+
     private fun updateChips() {
         val wakeOn = prefs.wakeWordEnabled
         binding.chipWakeWord.text = if (wakeOn) getString(R.string.wake_word_on) else getString(R.string.wake_word_off)
@@ -676,6 +693,35 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             db.btnToggleKeyVisibility.text = if (keyVisible) "HIDE" else "SHOW"
         }
 
+        // Optional Model Name & Auto-discovery
+        db.etModelName.setText(prefs.modelName)
+        db.tvModelStatus.text = "Active: ${prefs.modelName} (auto-fallback on 404)"
+
+        db.btnAutoModel.setOnClickListener {
+            val candidateKey = db.etApiKey.text.toString().trim().ifBlank { prefs.apiKey }
+            if (candidateKey.isBlank()) {
+                db.tvModelStatus.text = "Enter an API key first to auto-discover models."
+                return@setOnClickListener
+            }
+            db.btnAutoModel.isEnabled = false
+            db.btnAutoModel.text = "…"
+            db.tvModelStatus.text = "Querying available Gemini Flash models…"
+            lifecycleScope.launch {
+                val found = geminiClient.discoverLatestFlashModel(candidateKey)
+                if (!dialog.isShowing) return@launch
+                db.btnAutoModel.isEnabled = true
+                db.btnAutoModel.text = "AUTO"
+                found.onSuccess { modelId ->
+                    db.etModelName.setText(modelId)
+                    db.tvModelStatus.text = "Found latest Flash model: $modelId (tap SAVE)"
+                    db.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.hud_green))
+                }.onFailure { err ->
+                    db.tvModelStatus.text = "Auto-discover failed: ${err.message}"
+                    db.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.hud_red))
+                }
+            }
+        }
+
         if (prefs.languageTag == JarvisPrefs.LANG_HI_IN) {
             db.rbHindi.isChecked = true
         } else {
@@ -708,9 +754,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         db.btnSave.setOnClickListener {
             val newKey = db.etApiKey.text.toString().trim()
+            val newModel = JarvisPrefs.normalizeModelId(db.etModelName.text.toString())
+                .ifBlank { JarvisPrefs.DEFAULT_MODEL_NAME }
+
             prefs.apiKey = newKey
+            prefs.modelName = newModel
             prefs.languageTag = if (db.rbHindi.isChecked) JarvisPrefs.LANG_HI_IN else JarvisPrefs.LANG_EN_IN
             configureTtsLanguage()
+            updateSystemLine()
 
             val wakeDesired = db.switchWakeWord.isChecked
             if (wakeDesired != prefs.wakeWordEnabled) {
@@ -721,9 +772,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
             if (newKey.isNotBlank() && currentHudState == HudState.ERROR) {
                 updateHudState(HudState.IDLE, "READY")
-                setSubtitle("Settings saved. Bolne ke liye center core par tap karein.", null)
+                setSubtitle("Settings saved ($newModel). Bolne ke liye center core par tap karein.", null)
             }
-            Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Settings saved • $newModel", Toast.LENGTH_SHORT).show()
             dialog.dismiss()
         }
 

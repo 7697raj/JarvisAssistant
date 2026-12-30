@@ -1,6 +1,7 @@
 package com.jarvis.assistant.brain
 
 import com.jarvis.assistant.data.JarvisAction
+import com.jarvis.assistant.data.JarvisPrefs
 import com.jarvis.assistant.data.JarvisResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -11,26 +12,280 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+data class GeminiCallResult(
+    val response: JarvisResponse,
+    val usedModel: String,
+    val autoSwitchedFrom: String? = null
+)
+
+private sealed class HttpCallOutcome {
+    data class Success(val body: String) : HttpCallOutcome()
+    data class HttpError(val code: Int, val apiMessage: String) : HttpCallOutcome()
+    data class Failure(val error: Exception) : HttpCallOutcome()
+}
 
 class GeminiClient {
 
     suspend fun askJarvis(
         apiKey: String,
+        modelName: String,
         userText: String,
         savedNotesSummary: String,
         languageTag: String
-    ): Result<JarvisResponse> = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) {
+    ): Result<GeminiCallResult> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
             return@withContext Result.failure(
                 IllegalStateException("Gemini API key missing. Settings mein key save karein.")
             )
         }
 
+        val initialModel = JarvisPrefs.normalizeModelId(modelName)
+            .ifBlank { JarvisPrefs.DEFAULT_MODEL_NAME }
+
+        val systemPrompt = buildSystemPrompt(savedNotesSummary, languageTag)
+        val requestBody = buildGenerateBody(systemPrompt, userText)
+
+        // 1) Try configured model first
+        val firstAttempt = executeGenerateContent(cleanKey, initialModel, requestBody)
+        when (firstAttempt) {
+            is HttpCallOutcome.Success -> {
+                return@withContext parseSuccess(firstAttempt.body, initialModel, null)
+            }
+
+            is HttpCallOutcome.Failure -> {
+                return@withContext Result.failure(firstAttempt.error)
+            }
+
+            is HttpCallOutcome.HttpError -> {
+                if (firstAttempt.code != 404) {
+                    return@withContext Result.failure(
+                        RuntimeException(formatHttpError(initialModel, firstAttempt.code, firstAttempt.apiMessage))
+                    )
+                }
+            }
+        }
+
+        // 2) Model returned 404 -> discover available Gemini Flash models and retry automatically
+        val discoveryResult = discoverFlashModelsInternal(cleanKey, excludeModels = setOf(initialModel))
+        val candidates = discoveryResult.getOrNull().orEmpty()
+        if (candidates.isEmpty()) {
+            val discoveryErr = discoveryResult.exceptionOrNull()?.message
+            val detail = if (!discoveryErr.isNullOrBlank()) " ($discoveryErr)" else ""
+            return@withContext Result.failure(
+                RuntimeException(
+                    "Model $initialModel उपलब्ध नहीं मिला (404) और कोई विकल्प model नहीं मिला$detail. Settings में Model Name जांचें।"
+                )
+            )
+        }
+
+        val attempted = mutableListOf(initialModel)
+        var lastErrorMsg = ""
+
+        for (candidate in candidates.take(MAX_AUTO_RETRIES)) {
+            attempted.add(candidate)
+            when (val retry = executeGenerateContent(cleanKey, candidate, requestBody)) {
+                is HttpCallOutcome.Success -> {
+                    return@withContext parseSuccess(
+                        rawEnvelope = retry.body,
+                        usedModel = candidate,
+                        autoSwitchedFrom = initialModel
+                    )
+                }
+
+                is HttpCallOutcome.Failure -> {
+                    return@withContext Result.failure(retry.error)
+                }
+
+                is HttpCallOutcome.HttpError -> {
+                    if (retry.code != 404) {
+                        return@withContext Result.failure(
+                            RuntimeException(formatHttpError(candidate, retry.code, retry.apiMessage))
+                        )
+                    }
+                    lastErrorMsg = formatHttpError(candidate, retry.code, retry.apiMessage)
+                }
+            }
+        }
+
+        val availableHint = candidates.take(5).joinToString(", ")
+        Result.failure(
+            RuntimeException(
+                "Tried: ${attempted.joinToString(", ")}. $lastErrorMsg Available: $availableHint"
+            )
+        )
+    }
+
+    /**
+     * Queries GET .../v1beta/models?key=... and returns the latest compatible Gemini Flash model ID
+     * (normalized without the `models/` prefix).
+     */
+    suspend fun discoverLatestFlashModel(
+        apiKey: String,
+        excludeModels: Set<String> = emptySet()
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Pehle API key enter karein."))
+        }
+        discoverFlashModelsInternal(cleanKey, excludeModels).mapCatching { list ->
+            list.firstOrNull() ?: throw RuntimeException("No compatible Gemini generateContent model found.")
+        }
+    }
+
+    private fun discoverFlashModelsInternal(
+        apiKey: String,
+        excludeModels: Set<String>
+    ): Result<List<String>> {
+        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+        val url = URL("$BASE_URL/models?key=$encodedKey")
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 12_000
+                readTimeout = 15_000
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.use {
+                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()
+            }.orEmpty()
+
+            if (code !in 200..299) {
+                val apiMsg = extractErrorMessage(body)
+                return Result.failure(
+                    RuntimeException("Model list failed ($code)${if (apiMsg.isNotBlank()) ": $apiMsg" else ""}")
+                )
+            }
+
+            val excludedNormalized = excludeModels.map { JarvisPrefs.normalizeModelId(it).lowercase() }.toSet()
+            val modelsArray = JSONObject(body).optJSONArray("models") ?: JSONArray()
+            val eligible = mutableListOf<String>()
+
+            for (i in 0 until modelsArray.length()) {
+                val obj = modelsArray.optJSONObject(i) ?: continue
+                val rawName = obj.optString("name", "")
+                val modelId = JarvisPrefs.normalizeModelId(rawName)
+                if (modelId.isBlank()) continue
+                if (modelId.lowercase() in excludedNormalized) continue
+
+                val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                var supportsGenerate = false
+                for (m in 0 until methods.length()) {
+                    if (methods.optString(m) == "generateContent") {
+                        supportsGenerate = true
+                        break
+                    }
+                }
+                if (!supportsGenerate) continue
+
+                val lower = modelId.lowercase()
+                if (EXCLUDED_KEYWORDS.any { lower.contains(it) }) continue
+
+                eligible.add(modelId)
+            }
+
+            val ranked = eligible.distinctBy { it.lowercase() }
+                .sortedWith(modelPriorityComparator())
+            Result.success(ranked)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun modelPriorityComparator(): Comparator<String> {
+        return compareByDescending<String> { modelTier(it) }
+            .thenByDescending { isStableRelease(it) }
+            .thenByDescending { extractVersionComponent(it, 0) }
+            .thenByDescending { extractVersionComponent(it, 1) }
+            .thenByDescending { extractVersionComponent(it, 2) }
+            .thenByDescending { if (it.lowercase().contains("-lite")) 0 else 1 }
+            .thenByDescending { if (it.lowercase().contains("latest")) 1 else 0 }
+            .thenBy { it.length }
+    }
+
+    private fun modelTier(modelId: String): Int {
+        val lower = modelId.lowercase()
+        val isGemini = lower.startsWith("gemini-")
+        val isFlash = lower.contains("flash")
+        return when {
+            isGemini && isFlash -> 3
+            isFlash -> 2
+            isGemini -> 1
+            else -> 0
+        }
+    }
+
+    private fun isStableRelease(modelId: String): Int {
+        val lower = modelId.lowercase()
+        val isUnstable = lower.contains("preview") ||
+            lower.contains("exp") ||
+            lower.contains("alpha") ||
+            lower.contains("beta") ||
+            lower.contains("tuning")
+        return if (isUnstable) 0 else 1
+    }
+
+    private fun extractVersionComponent(modelId: String, index: Int): Int {
+        val match = VERSION_REGEX.find(modelId.lowercase()) ?: return 0
+        return match.groupValues.getOrNull(index + 1)?.toIntOrNull() ?: 0
+    }
+
+    private fun executeGenerateContent(
+        apiKey: String,
+        modelId: String,
+        bodyJson: String
+    ): HttpCallOutcome {
+        val cleanModel = JarvisPrefs.normalizeModelId(modelId)
+        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+        // Guaranteed single models/ segment with no duplicate prefix
+        val endpoint = "$BASE_URL/models/$cleanModel:generateContent?key=$encodedKey"
+
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL(endpoint)
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 15_000
+                readTimeout = 25_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(bodyJson)
+                writer.flush()
+            }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val responseText = stream?.use {
+                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()
+            }.orEmpty()
+
+            if (code in 200..299) {
+                HttpCallOutcome.Success(responseText)
+            } else {
+                HttpCallOutcome.HttpError(code, extractErrorMessage(responseText))
+            }
+        } catch (e: Exception) {
+            HttpCallOutcome.Failure(e)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun buildSystemPrompt(savedNotesSummary: String, languageTag: String): String {
         val now = SimpleDateFormat("EEEE, dd MMM yyyy HH:mm", Locale.ENGLISH).format(Date())
-        val systemPrompt = """
+        return """
             You are J.A.R.V.I.S., Tony Stark's intelligent personal AI assistant running on an Android phone in India.
             Current local time: $now.
             Preferred UI language: $languageTag.
@@ -52,82 +307,69 @@ class GeminiClient {
                - "open_app": when the user asks to open an installed app (e.g., YouTube, WhatsApp, Chrome, Camera, Settings, Maps, Calculator). Put the app name or Android package name in "data".
                - "none": for normal questions, conversations, math, time, or when answering from saved notes directly. Set "data" to "".
         """.trimIndent()
+    }
 
-        var conn: HttpURLConnection? = null
-        try {
-            val url = URL(ENDPOINT)
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 15_000
-                readTimeout = 25_000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("x-goog-api-key", apiKey)
-            }
-
-            val body = JSONObject().apply {
-                put(
-                    "systemInstruction",
-                    JSONObject().put(
-                        "parts",
-                        JSONArray().put(JSONObject().put("text", systemPrompt))
-                    )
+    private fun buildGenerateBody(systemPrompt: String, userText: String): String {
+        return JSONObject().apply {
+            put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemPrompt))
                 )
-                put(
-                    "contents",
-                    JSONArray().put(
-                        JSONObject().apply {
-                            put("role", "user")
-                            put("parts", JSONArray().put(JSONObject().put("text", userText)))
-                        }
-                    )
-                )
-                put(
-                    "generationConfig",
+            )
+            put(
+                "contents",
+                JSONArray().put(
                     JSONObject().apply {
-                        put("temperature", 0.4)
-                        put("maxOutputTokens", 512)
-                        put("responseMimeType", "application/json")
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", userText)))
                     }
                 )
-            }
-
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(body.toString())
-                writer.flush()
-            }
-
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val responseText = stream?.use {
-                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()
-            }.orEmpty()
-
-            if (code !in 200..299) {
-                val apiMsg = try {
-                    JSONObject(responseText).optJSONObject("error")?.optString("message").orEmpty()
-                } catch (_: Exception) {
-                    ""
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("temperature", 0.4)
+                    put("maxOutputTokens", 1024)
+                    put("responseMimeType", "application/json")
                 }
-                val friendly = when (code) {
-                    400, 403 -> "API key invalid ya permission denied ($code)."
-                    404 -> "Model gemini-2.5-flash उपलब्ध नहीं मिला ($code)."
-                    429 -> "Rate limit hit ($code). कुछ देर बाद फिर कोशिश करें।"
-                    else -> if (apiMsg.isNotBlank()) "Gemini error ($code): $apiMsg" else "Gemini HTTP error $code"
-                }
-                return@withContext Result.failure(RuntimeException(friendly))
-            }
+            )
+        }.toString()
+    }
 
-            val rawModelText = extractModelText(responseText)
-            if (rawModelText.isBlank()) {
-                return@withContext Result.failure(RuntimeException("Gemini ne khali jawab diya."))
-            }
+    private fun parseSuccess(
+        rawEnvelope: String,
+        usedModel: String,
+        autoSwitchedFrom: String?
+    ): Result<GeminiCallResult> {
+        val rawModelText = extractModelText(rawEnvelope)
+        if (rawModelText.isBlank()) {
+            return Result.failure(RuntimeException("Gemini ($usedModel) ne khali jawab diya."))
+        }
+        return Result.success(
+            GeminiCallResult(
+                response = parseJarvisJson(rawModelText),
+                usedModel = usedModel,
+                autoSwitchedFrom = autoSwitchedFrom
+            )
+        )
+    }
 
-            Result.success(parseJarvisJson(rawModelText))
-        } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            conn?.disconnect()
+    private fun formatHttpError(modelId: String, code: Int, apiMsg: String): String {
+        return when (code) {
+            400, 403 -> "API key invalid ya permission denied ($code)."
+            404 -> "Model $modelId उपलब्ध नहीं मिला (404)."
+            429 -> "Rate limit hit ($code). कुछ देर बाद फिर कोशिश करें।"
+            else -> if (apiMsg.isNotBlank()) "Gemini error ($code): $apiMsg" else "Gemini HTTP error $code"
+        }
+    }
+
+    private fun extractErrorMessage(responseText: String): String {
+        return try {
+            JSONObject(responseText).optJSONObject("error")?.optString("message").orEmpty()
+        } catch (_: Exception) {
+            ""
         }
     }
 
@@ -140,7 +382,6 @@ class GeminiClient {
         val sb = StringBuilder()
         for (i in 0 until parts.length()) {
             val part = parts.optJSONObject(i) ?: continue
-            // Skip any thinking parts if ever present
             if (part.optBoolean("thought", false)) continue
             val text = part.optString("text", "")
             if (text.isNotBlank()) sb.append(text)
@@ -180,7 +421,24 @@ class GeminiClient {
     }
 
     companion object {
-        private const val ENDPOINT =
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+        private const val MAX_AUTO_RETRIES = 3
+
+        private val VERSION_REGEX = Regex("gemini-(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?")
+        private val EXCLUDED_KEYWORDS = listOf(
+            "embedding",
+            "aqa",
+            "imagen",
+            "veo",
+            "tts",
+            "audio",
+            "live",
+            "robotics",
+            "computer-use",
+            "image-generation",
+            "-image",
+            "bisheng",
+            "learnlm"
+        )
     }
 }

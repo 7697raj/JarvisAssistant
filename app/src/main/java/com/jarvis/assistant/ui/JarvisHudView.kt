@@ -145,7 +145,7 @@ class JarvisHudView @JvmOverloads constructor(
     private fun hintForState(state: HudState): String = when (state) {
         HudState.IDLE -> "TAP CORE"
         HudState.LISTENING -> "SPEAK NOW"
-        HudState.THINKING -> "GEMINI 2.5"
+        HudState.THINKING -> "GEMINI AI"
         HudState.SPEAKING -> "TAP TO STOP"
         HudState.ERROR -> "RETRY"
     }

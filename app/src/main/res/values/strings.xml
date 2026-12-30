@@ -25,8 +25,10 @@
     <string name="notif_action_stop">Stop</string>
 
     <string name="settings_title">SYSTEM SETTINGS</string>
-    <string name="settings_api_label">GEMINI API KEY (gemini-2.5-flash)</string>
+    <string name="settings_api_label">GEMINI API KEY</string>
     <string name="settings_api_hint">AIza…</string>
+    <string name="settings_model_label">MODEL NAME (OPTIONAL • AUTO-DISCOVER ON 404)</string>
+    <string name="settings_model_hint">gemini-2.5-flash</string>
     <string name="settings_lang_label">SPEECH &amp; TTS LANGUAGE</string>
     <string name="settings_wake_label">Background Wake-Word Service</string>
     <string name="settings_wake_desc">Listens for \"Jarvis\" or \"जार्विस\" with foreground notification</string>
