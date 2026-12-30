@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -28,8 +30,9 @@ import com.jarvis.assistant.data.JarvisPrefs
 
 /**
  * Toggleable Foreground Service that keeps listening in the background via Android's
- * SpeechRecognizer for the wake word "Jarvis" / "जार्विस".
- * Coordinates pause/resume with MainActivity so only one SpeechRecognizer owns the mic at once.
+ * SpeechRecognizer for "Jarvis", "जार्विस", and close Hindi/English phonetic matches.
+ * Plays a short activation tone, brings MainActivity to the foreground, and hands off
+ * cleanly so the HUD starts listening immediately.
  */
 class WakeWordService : Service() {
 
@@ -104,7 +107,11 @@ class WakeWordService : Service() {
 
     private fun buildForegroundNotification(contentText: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            )
         }
         val openPending = PendingIntent.getActivity(
             this, 100, openIntent,
@@ -172,15 +179,15 @@ class WakeWordService : Service() {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, prefs.languageTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1300L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
             }
 
             isListeningActive = true
             speechRecognizer?.startListening(recognizerIntent)
         } catch (_: Exception) {
             isListeningActive = false
-            scheduleRestart(1800L)
+            scheduleRestart(1400L)
         }
     }
 
@@ -196,11 +203,11 @@ class WakeWordService : Service() {
         override fun onError(error: Int) {
             isListeningActive = false
             val backoff = when (error) {
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1500L
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1200L
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 5000L
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 2500L
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 350L
-                else -> 900L
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 2000L
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 250L
+                else -> 750L
             }
             scheduleRestart(backoff)
         }
@@ -210,7 +217,7 @@ class WakeWordService : Service() {
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
             val triggered = checkForWakeWord(matches, isFinal = true)
             if (!triggered) {
-                scheduleRestart(350L)
+                scheduleRestart(250L)
             }
         }
 
@@ -225,18 +232,19 @@ class WakeWordService : Service() {
     private fun checkForWakeWord(candidates: List<String>, isFinal: Boolean): Boolean {
         if (candidates.isEmpty()) return false
         val now = System.currentTimeMillis()
-        if (now - lastTriggerMs < 3200L) return false
+        if (now - lastTriggerMs < 2800L) return false
 
         for (candidate in candidates) {
-            val lower = candidate.lowercase().trim()
-            val matchedWord = WAKE_WORDS.firstOrNull { lower.contains(it) } ?: continue
+            val matched = findWakeWordMatch(candidate) ?: continue
 
             lastTriggerMs = now
-            // Extract optional trailing command spoken right after "Jarvis"
+            // Extract optional trailing command spoken right after the wake word
             val trailingCommand = if (isFinal) {
-                val idx = lower.indexOf(matchedWord)
+                val lower = candidate.lowercase()
+                val idx = lower.indexOf(matched)
                 if (idx >= 0) {
-                    candidate.substring(idx + matchedWord.length).trim(' ', ',', '.', '?', '!', '।')
+                    candidate.substring(idx + matched.length)
+                        .trim(' ', ',', '.', '?', '!', '।', '-', ':')
                 } else {
                     ""
                 }
@@ -247,10 +255,41 @@ class WakeWordService : Service() {
             isPausedForHud = true
             handler.removeCallbacks(restartRunnable)
             stopListeningInternal()
+            playActivationTone()
             launchJarvisHud(trailingCommand)
             return true
         }
         return false
+    }
+
+    private fun findWakeWordMatch(text: String): String? {
+        val lower = text.lowercase().trim()
+        if (lower.isEmpty()) return null
+
+        // Direct substring match against English + Hindi phonetic variants
+        WAKE_WORDS.firstOrNull { lower.contains(it) }?.let { return it }
+
+        // Handle split transcriptions like "jar vis", "jar viz", "जार विस"
+        val collapsed = lower.replace(Regex("[\\s.,!?।\\-]+"), "")
+        if (COLLAPSED_WAKE_WORDS.any { collapsed.contains(it) }) {
+            return lower
+        }
+        return null
+    }
+
+    private fun playActivationTone() {
+        try {
+            val toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 85)
+            toneGen.startTone(ToneGenerator.TONE_PROP_ACK, 150)
+            handler.postDelayed({
+                try {
+                    toneGen.release()
+                } catch (_: Exception) {
+                }
+            }, 300L)
+        } catch (_: Exception) {
+            // Audio stream unavailable or muted; proceed seamlessly
+        }
     }
 
     private fun launchJarvisHud(initialCommand: String) {
@@ -260,7 +299,8 @@ class WakeWordService : Service() {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
             )
             putExtra(MainActivity.EXTRA_WAKE_TRIGGERED, true)
             if (initialCommand.isNotBlank()) {
@@ -285,7 +325,7 @@ class WakeWordService : Service() {
             .setAutoCancel(true)
             .setFullScreenIntent(fullScreenPending, true)
             .setContentIntent(fullScreenPending)
-            .setTimeoutAfter(5000L)
+            .setTimeoutAfter(4500L)
             .build()
 
         val nm = getSystemService(NotificationManager::class.java)
@@ -306,7 +346,7 @@ class WakeWordService : Service() {
                 PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
                 "jarvis:WakeWordLock"
             )
-            wl.acquire(4_000L)
+            wl.acquire(4_500L)
         } catch (_: Exception) {
             // Ignore on restricted OEM devices
         }
@@ -350,12 +390,57 @@ class WakeWordService : Service() {
         private const val NOTIF_ID_TRIGGER = 1002
 
         private val WAKE_WORDS = listOf(
+            // English & close phonetic transcriptions
             "jarvis",
             "jarvish",
             "jarves",
+            "jarvas",
+            "jarviss",
+            "jarvies",
+            "jarviz",
+            "jervis",
+            "jervish",
+            "harvis",
+            "charvis",
+            "sarvis",
+            "garvis",
+            "jaavis",
+            "jabis",
+            "jar vis",
+            "jar viz",
+            "jar vish",
+            // Hindi Devanagari & close phonetic spellings
             "जार्विस",
             "जर्विस",
-            "जारवीस"
+            "जारवीस",
+            "जारविस",
+            "जरविस",
+            "जार्बिस",
+            "जाविस",
+            "जारविश",
+            "जर्विश",
+            "जार्वेस",
+            "जर्वेस",
+            "जार्वस",
+            "जॉर्विस",
+            "जॉरविस",
+            "जारबीस",
+            "जार विस",
+            "जर विस"
+        )
+
+        private val COLLAPSED_WAKE_WORDS = listOf(
+            "jarvis",
+            "jarvish",
+            "jarves",
+            "jarviz",
+            "jervis",
+            "harvis",
+            "जार्विस",
+            "जर्विस",
+            "जारविस",
+            "जारवीस",
+            "जार्बिस"
         )
 
         @Volatile

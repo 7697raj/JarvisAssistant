@@ -10,7 +10,7 @@ import org.json.JSONObject
 /**
  * Stores the Gemini API key in EncryptedSharedPreferences (with graceful fallback
  * to MODE_PRIVATE SharedPreferences on devices with broken Keystore implementations)
- * and persists notes and assistant settings in SharedPreferences.
+ * and persists notes, sticky model state, and assistant settings in SharedPreferences.
  */
 class JarvisPrefs(context: Context) {
 
@@ -42,6 +42,10 @@ class JarvisPrefs(context: Context) {
             securePrefs.edit().putString(KEY_API_KEY, value.trim()).apply()
         }
 
+    /**
+     * Active/locked Gemini model ID. Once a model succeeds (HTTP 200) or the user picks one
+     * manually in Settings, the app stays on it and never auto-reverts to a higher-version model.
+     */
     var modelName: String
         get() {
             val saved = normalizeModelId(prefs.getString(KEY_MODEL_NAME, DEFAULT_MODEL_NAME).orEmpty())
@@ -50,6 +54,12 @@ class JarvisPrefs(context: Context) {
         set(value) {
             val clean = normalizeModelId(value)
             prefs.edit().putString(KEY_MODEL_NAME, clean.ifBlank { DEFAULT_MODEL_NAME }).apply()
+        }
+
+    var lastVerifiedModel: String
+        get() = normalizeModelId(prefs.getString(KEY_LAST_VERIFIED_MODEL, "").orEmpty())
+        set(value) {
+            prefs.edit().putString(KEY_LAST_VERIFIED_MODEL, normalizeModelId(value)).apply()
         }
 
     var languageTag: String
@@ -63,6 +73,34 @@ class JarvisPrefs(context: Context) {
         set(value) {
             prefs.edit().putBoolean(KEY_WAKE_WORD_ENABLED, value).apply()
         }
+
+    var autoListenOnOpen: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_LISTEN_ON_OPEN, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_LISTEN_ON_OPEN, value).apply()
+        }
+
+    fun getCachedModels(): List<String> {
+        val raw = prefs.getString(KEY_CACHED_MODELS_JSON, "[]").orEmpty()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val m = normalizeModelId(arr.optString(i, ""))
+                    if (m.isNotBlank()) add(m)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveCachedModels(models: List<String>) {
+        val arr = JSONArray()
+        models.map { normalizeModelId(it) }.filter { it.isNotBlank() }.distinctBy { it.lowercase() }
+            .forEach { arr.put(it) }
+        prefs.edit().putString(KEY_CACHED_MODELS_JSON, arr.toString()).apply()
+    }
 
     fun getNotes(): List<NoteItem> {
         val raw = prefs.getString(KEY_NOTES_JSON, "[]").orEmpty()
@@ -137,8 +175,11 @@ class JarvisPrefs(context: Context) {
 
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_MODEL_NAME = "gemini_model_name"
+        private const val KEY_LAST_VERIFIED_MODEL = "gemini_last_verified_model"
+        private const val KEY_CACHED_MODELS_JSON = "gemini_cached_models_json"
         private const val KEY_LANGUAGE = "speech_language"
         private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
+        private const val KEY_AUTO_LISTEN_ON_OPEN = "auto_listen_on_open"
         private const val KEY_NOTES_JSON = "saved_notes_json"
 
         const val DEFAULT_MODEL_NAME = "gemini-2.5-flash"

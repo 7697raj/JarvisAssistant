@@ -65,6 +65,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var currentHudState = HudState.IDLE
     private var pendingStartListeningAfterPerm = false
     private var pendingWakeStartAfterPerm = false
+    private var shouldAutoListenOnResume = false
+    private var isModalDialogOpen = false
+
+    private val autoListenRunnable = Runnable {
+        if (isFinishing || isDestroyed || isModalDialogOpen) return@Runnable
+        if (!hasRecordAudioPermission() || prefs.apiKey.isBlank()) return@Runnable
+        if (isListening || currentHudState == HudState.THINKING || currentHudState == HudState.SPEAKING) {
+            return@Runnable
+        }
+        startVoiceListening()
+    }
 
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -111,7 +122,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             WakeWordService.start(this)
         }
 
+        // Auto-listen on initial app launch when enabled
+        shouldAutoListenOnResume = prefs.autoListenOnOpen
         handleIncomingIntent(intent)
+    }
+
+    override fun onRestart() {
+        super.onRestart()
+        // Coming back to foreground from launcher/home/another app
+        if (prefs.autoListenOnOpen) {
+            shouldAutoListenOnResume = true
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -129,10 +150,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         updateNotesBadge()
         updateChips()
         updateSystemLine()
+
+        if (shouldAutoListenOnResume) {
+            shouldAutoListenOnResume = false
+            if (prefs.autoListenOnOpen && !isModalDialogOpen &&
+                hasRecordAudioPermission() && prefs.apiKey.isNotBlank() &&
+                currentHudState != HudState.THINKING && currentHudState != HudState.SPEAKING
+            ) {
+                scheduleAutoListen(AUTO_LISTEN_DELAY_MS)
+            }
+        }
     }
 
     override fun onPause() {
         super.onPause()
+        mainHandler.removeCallbacks(autoListenRunnable)
         stopVoiceListening(silent = true)
         if (prefs.wakeWordEnabled && hasRecordAudioPermission()) {
             if (WakeWordService.isRunning) {
@@ -231,6 +263,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun scheduleAutoListen(delayMs: Long) {
+        mainHandler.removeCallbacks(autoListenRunnable)
+        mainHandler.postDelayed(autoListenRunnable, delayMs)
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         val wakeTriggered = intent.getBooleanExtra(EXTRA_WAKE_TRIGGERED, false)
@@ -243,22 +280,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         binding.jarvisHudView.triggerRipple()
         if (initialCommand.isNotEmpty()) {
+            // Skip auto-listen because we already have the spoken command
+            shouldAutoListenOnResume = false
+            mainHandler.removeCallbacks(autoListenRunnable)
             processUserCommand(initialCommand)
         } else {
-            mainHandler.postDelayed({
-                if (!isFinishing && !isDestroyed) {
-                    if (hasRecordAudioPermission()) {
-                        startVoiceListening()
-                    } else {
-                        pendingStartListeningAfterPerm = true
-                        requestCorePermissions()
-                    }
-                }
-            }, 350L)
+            // Wake word ALWAYS listens right away after 300ms
+            shouldAutoListenOnResume = false
+            if (hasRecordAudioPermission()) {
+                scheduleAutoListen(AUTO_LISTEN_DELAY_MS)
+            } else {
+                pendingStartListeningAfterPerm = true
+                requestCorePermissions()
+            }
         }
     }
 
     private fun onCoreTapped() {
+        mainHandler.removeCallbacks(autoListenRunnable)
         when (currentHudState) {
             HudState.IDLE, HudState.ERROR -> {
                 if (!hasRecordAudioPermission()) {
@@ -450,16 +489,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 modelName = configuredModel,
                 userText = userText,
                 savedNotesSummary = prefs.formatNotesForPrompt(),
-                languageTag = prefs.languageTag
+                languageTag = prefs.languageTag,
+                cachedModels = prefs.getCachedModels()
             )
 
             result.onSuccess { callResult ->
+                if (callResult.discoveredModels.isNotEmpty()) {
+                    prefs.saveCachedModels(callResult.discoveredModels)
+                }
+                // Always lock & remember the verified working model (never revert to overloaded higher models)
+                prefs.lastVerifiedModel = callResult.usedModel
                 if (callResult.autoSwitchedFrom != null) {
                     prefs.modelName = callResult.usedModel
                     updateSystemLine()
                     Toast.makeText(
                         this@MainActivity,
-                        "Auto-switched model: ${callResult.autoSwitchedFrom} → ${callResult.usedModel}",
+                        "Locked working model: ${callResult.usedModel} (from ${callResult.autoSwitchedFrom})",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -661,10 +706,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     // ---- Dialogs ----
 
     private fun showSettingsDialog() {
+        mainHandler.removeCallbacks(autoListenRunnable)
+        isModalDialogOpen = true
+
         val dialog = Dialog(this, R.style.Theme_JarvisHud_Dialog)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val db = DialogSettingsBinding.inflate(layoutInflater)
         dialog.setContentView(db.root)
+        dialog.setOnDismissListener { isModalDialogOpen = false }
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setLayout(
@@ -693,30 +742,45 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             db.btnToggleKeyVisibility.text = if (keyVisible) "HIDE" else "SHOW"
         }
 
-        // Optional Model Name & Auto-discovery
+        // Sticky active model & manual selectable list via AUTO button
+        val verifiedModel = prefs.lastVerifiedModel
         db.etModelName.setText(prefs.modelName)
-        db.tvModelStatus.text = "Active: ${prefs.modelName} (auto-fallback on 404)"
+        db.tvModelStatus.text = if (verifiedModel.isNotBlank() && verifiedModel.equals(prefs.modelName, ignoreCase = true)) {
+            "Locked working model: $verifiedModel (failover on 503/429/404)"
+        } else {
+            "Active: ${prefs.modelName} (sticky; failover only on 503/429/404)"
+        }
 
         db.btnAutoModel.setOnClickListener {
             val candidateKey = db.etApiKey.text.toString().trim().ifBlank { prefs.apiKey }
             if (candidateKey.isBlank()) {
-                db.tvModelStatus.text = "Enter an API key first to auto-discover models."
+                db.tvModelStatus.text = "Enter an API key first to list available models."
                 return@setOnClickListener
             }
             db.btnAutoModel.isEnabled = false
             db.btnAutoModel.text = "…"
-            db.tvModelStatus.text = "Querying available Gemini Flash models…"
+            db.tvModelStatus.text = "Fetching available generateContent models…"
+            db.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.hud_text_secondary))
             lifecycleScope.launch {
-                val found = geminiClient.discoverLatestFlashModel(candidateKey)
+                val found = geminiClient.discoverAvailableModels(candidateKey)
                 if (!dialog.isShowing) return@launch
                 db.btnAutoModel.isEnabled = true
                 db.btnAutoModel.text = "AUTO"
-                found.onSuccess { modelId ->
-                    db.etModelName.setText(modelId)
-                    db.tvModelStatus.text = "Found latest Flash model: $modelId (tap SAVE)"
-                    db.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.hud_green))
+                found.onSuccess { models ->
+                    if (models.isEmpty()) {
+                        db.tvModelStatus.text = "No compatible Gemini generateContent models found."
+                        db.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.hud_red))
+                        return@onSuccess
+                    }
+                    prefs.saveCachedModels(models)
+                    showModelPickerDialog(models, db.etModelName.text.toString()) { selected ->
+                        // Fill the input field only; user locks it by tapping SAVE (never auto-overwrites manual choice)
+                        db.etModelName.setText(selected)
+                        db.tvModelStatus.text = "Selected: $selected (tap SAVE to lock)"
+                        db.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.hud_green))
+                    }
                 }.onFailure { err ->
-                    db.tvModelStatus.text = "Auto-discover failed: ${err.message}"
+                    db.tvModelStatus.text = "Model list failed: ${err.message}"
                     db.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.hud_red))
                 }
             }
@@ -728,6 +792,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             db.rbEnglish.isChecked = true
         }
 
+        db.switchAutoListen.isChecked = prefs.autoListenOnOpen
         db.switchWakeWord.isChecked = prefs.wakeWordEnabled
 
         val exempted = isBatteryOptimizationIgnored()
@@ -759,6 +824,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
             prefs.apiKey = newKey
             prefs.modelName = newModel
+            prefs.autoListenOnOpen = db.switchAutoListen.isChecked
             prefs.languageTag = if (db.rbHindi.isChecked) JarvisPrefs.LANG_HI_IN else JarvisPrefs.LANG_EN_IN
             configureTtsLanguage()
             updateSystemLine()
@@ -774,18 +840,50 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 updateHudState(HudState.IDLE, "READY")
                 setSubtitle("Settings saved ($newModel). Bolne ke liye center core par tap karein.", null)
             }
-            Toast.makeText(this, "Settings saved • $newModel", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Settings locked • $newModel", Toast.LENGTH_SHORT).show()
             dialog.dismiss()
         }
 
         dialog.show()
     }
 
+    private fun showModelPickerDialog(
+        models: List<String>,
+        currentInput: String,
+        onSelected: (String) -> Unit
+    ) {
+        val currentClean = JarvisPrefs.normalizeModelId(currentInput)
+        val verifiedClean = prefs.lastVerifiedModel
+        val labels = models.map { model ->
+            val tags = mutableListOf<String>()
+            if (model.equals(verifiedClean, ignoreCase = true)) tags.add("LOCKED OK")
+            if (model.equals(currentClean, ignoreCase = true)) tags.add("CURRENT")
+            if (tags.isEmpty()) model else "$model  [${tags.joinToString(" • ")}]"
+        }.toTypedArray()
+
+        val checkedIdx = models.indexOfFirst { it.equals(currentClean, ignoreCase = true) }
+
+        val pickerDialog = androidx.appcompat.app.AlertDialog.Builder(this, R.style.Theme_JarvisHud_Dialog)
+            .setTitle("Select Gemini Model (${models.size})")
+            .setSingleChoiceItems(labels, checkedIdx) { picker, which ->
+                onSelected(models[which])
+                picker.dismiss()
+            }
+            .setNegativeButton(getString(R.string.btn_cancel), null)
+            .create()
+        pickerDialog.window?.setBackgroundDrawableResource(R.drawable.bg_hud_panel)
+        pickerDialog.show()
+    }
+
     private fun showNotesDialog() {
+        mainHandler.removeCallbacks(autoListenRunnable)
+        isModalDialogOpen = true
+
         val dialog = Dialog(this, R.style.Theme_JarvisHud_Dialog)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val db = DialogNotesBinding.inflate(layoutInflater)
         dialog.setContentView(db.root)
+        dialog.setOnDismissListener { isModalDialogOpen = false }
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setLayout(
@@ -848,5 +946,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     companion object {
         const val EXTRA_WAKE_TRIGGERED = "com.jarvis.assistant.EXTRA_WAKE_TRIGGERED"
         const val EXTRA_INITIAL_COMMAND = "com.jarvis.assistant.EXTRA_INITIAL_COMMAND"
+        private const val AUTO_LISTEN_DELAY_MS = 300L
     }
 }

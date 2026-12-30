@@ -20,7 +20,8 @@ import java.util.Locale
 data class GeminiCallResult(
     val response: JarvisResponse,
     val usedModel: String,
-    val autoSwitchedFrom: String? = null
+    val autoSwitchedFrom: String? = null,
+    val discoveredModels: List<String> = emptyList()
 )
 
 private sealed class HttpCallOutcome {
@@ -31,12 +32,19 @@ private sealed class HttpCallOutcome {
 
 class GeminiClient {
 
+    /**
+     * Calls the currently locked/configured model first and NEVER reverts to a higher-version
+     * model when the active model succeeds. Only if the active model returns HTTP 503 (High Demand),
+     * 429 (Rate Limit), or 404 (Not Found) does it walk through discovered Gemini Flash/Lite models,
+     * returning the first working model so the caller can lock onto it.
+     */
     suspend fun askJarvis(
         apiKey: String,
         modelName: String,
         userText: String,
         savedNotesSummary: String,
-        languageTag: String
+        languageTag: String,
+        cachedModels: List<String> = emptyList()
     ): Result<GeminiCallResult> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isBlank()) {
@@ -51,11 +59,11 @@ class GeminiClient {
         val systemPrompt = buildSystemPrompt(savedNotesSummary, languageTag)
         val requestBody = buildGenerateBody(systemPrompt, userText)
 
-        // 1) Try configured model first
+        // 1) Always try the active/locked model first (sticky behavior).
         val firstAttempt = executeGenerateContent(cleanKey, initialModel, requestBody)
         when (firstAttempt) {
             is HttpCallOutcome.Success -> {
-                return@withContext parseSuccess(firstAttempt.body, initialModel, null)
+                return@withContext parseSuccess(firstAttempt.body, initialModel, null, emptyList())
             }
 
             is HttpCallOutcome.Failure -> {
@@ -63,7 +71,7 @@ class GeminiClient {
             }
 
             is HttpCallOutcome.HttpError -> {
-                if (firstAttempt.code != 404) {
+                if (firstAttempt.code !in FAILOVER_STATUS_CODES) {
                     return@withContext Result.failure(
                         RuntimeException(formatHttpError(initialModel, firstAttempt.code, firstAttempt.apiMessage))
                     )
@@ -71,21 +79,33 @@ class GeminiClient {
             }
         }
 
-        // 2) Model returned 404 -> discover available Gemini Flash models and retry automatically
-        val discoveryResult = discoverFlashModelsInternal(cleanKey, excludeModels = setOf(initialModel))
-        val candidates = discoveryResult.getOrNull().orEmpty()
+        val firstCode = (firstAttempt as HttpCallOutcome.HttpError).code
+        val firstErrMsg = formatHttpError(initialModel, firstCode, firstAttempt.apiMessage)
+
+        // 2) Active model hit 503 / 429 / 404 -> discover available Gemini Flash/Lite models and fail over.
+        val discoveryResult = discoverModelsInternal(cleanKey)
+        val liveModels = discoveryResult.getOrNull().orEmpty()
+        val combinedPool = if (liveModels.isNotEmpty()) {
+            liveModels
+        } else {
+            cachedModels
+        }
+
+        val candidates = combinedPool
+            .map { JarvisPrefs.normalizeModelId(it) }
+            .filter { it.isNotBlank() && !it.equals(initialModel, ignoreCase = true) }
+            .distinctBy { it.lowercase() }
+
         if (candidates.isEmpty()) {
             val discoveryErr = discoveryResult.exceptionOrNull()?.message
             val detail = if (!discoveryErr.isNullOrBlank()) " ($discoveryErr)" else ""
             return@withContext Result.failure(
-                RuntimeException(
-                    "Model $initialModel उपलब्ध नहीं मिला (404) और कोई विकल्प model नहीं मिला$detail. Settings में Model Name जांचें।"
-                )
+                RuntimeException("$firstErrMsg कोई दूसरा उपलब्ध Gemini मॉडल नहीं मिला$detail।")
             )
         }
 
         val attempted = mutableListOf(initialModel)
-        var lastErrorMsg = ""
+        var lastErrorMsg = firstErrMsg
 
         for (candidate in candidates.take(MAX_AUTO_RETRIES)) {
             attempted.add(candidate)
@@ -94,7 +114,8 @@ class GeminiClient {
                     return@withContext parseSuccess(
                         rawEnvelope = retry.body,
                         usedModel = candidate,
-                        autoSwitchedFrom = initialModel
+                        autoSwitchedFrom = initialModel,
+                        discoveredModels = liveModels
                     )
                 }
 
@@ -103,12 +124,11 @@ class GeminiClient {
                 }
 
                 is HttpCallOutcome.HttpError -> {
-                    if (retry.code != 404) {
-                        return@withContext Result.failure(
-                            RuntimeException(formatHttpError(candidate, retry.code, retry.apiMessage))
-                        )
-                    }
                     lastErrorMsg = formatHttpError(candidate, retry.code, retry.apiMessage)
+                    if (retry.code !in FAILOVER_STATUS_CODES) {
+                        return@withContext Result.failure(RuntimeException(lastErrorMsg))
+                    }
+                    // Continue to next available Flash/Lite model on 503 / 429 / 404
                 }
             }
         }
@@ -116,32 +136,25 @@ class GeminiClient {
         val availableHint = candidates.take(5).joinToString(", ")
         Result.failure(
             RuntimeException(
-                "Tried: ${attempted.joinToString(", ")}. $lastErrorMsg Available: $availableHint"
+                "Tried: ${attempted.joinToString(" → ")}. $lastErrorMsg Available: $availableHint"
             )
         )
     }
 
     /**
-     * Queries GET .../v1beta/models?key=... and returns the latest compatible Gemini Flash model ID
-     * (normalized without the `models/` prefix).
+     * Queries GET .../v1beta/models?key=... and returns all compatible Gemini generateContent models,
+     * ranked with stable Gemini Flash and Flash-Lite models first.
      */
-    suspend fun discoverLatestFlashModel(
-        apiKey: String,
-        excludeModels: Set<String> = emptySet()
-    ): Result<String> = withContext(Dispatchers.IO) {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isBlank()) {
-            return@withContext Result.failure(IllegalStateException("Pehle API key enter karein."))
+    suspend fun discoverAvailableModels(apiKey: String): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            val cleanKey = apiKey.trim()
+            if (cleanKey.isBlank()) {
+                return@withContext Result.failure(IllegalStateException("Pehle API key enter karein."))
+            }
+            discoverModelsInternal(cleanKey)
         }
-        discoverFlashModelsInternal(cleanKey, excludeModels).mapCatching { list ->
-            list.firstOrNull() ?: throw RuntimeException("No compatible Gemini generateContent model found.")
-        }
-    }
 
-    private fun discoverFlashModelsInternal(
-        apiKey: String,
-        excludeModels: Set<String>
-    ): Result<List<String>> {
+    private fun discoverModelsInternal(apiKey: String): Result<List<String>> {
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
         val url = URL("$BASE_URL/models?key=$encodedKey")
         var conn: HttpURLConnection? = null
@@ -164,7 +177,6 @@ class GeminiClient {
                 )
             }
 
-            val excludedNormalized = excludeModels.map { JarvisPrefs.normalizeModelId(it).lowercase() }.toSet()
             val modelsArray = JSONObject(body).optJSONArray("models") ?: JSONArray()
             val eligible = mutableListOf<String>()
 
@@ -173,7 +185,6 @@ class GeminiClient {
                 val rawName = obj.optString("name", "")
                 val modelId = JarvisPrefs.normalizeModelId(rawName)
                 if (modelId.isBlank()) continue
-                if (modelId.lowercase() in excludedNormalized) continue
 
                 val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
                 var supportsGenerate = false
@@ -202,12 +213,13 @@ class GeminiClient {
     }
 
     private fun modelPriorityComparator(): Comparator<String> {
+        // Prefer Gemini Flash / Flash-Lite stable models, then higher version, then full Flash over Lite
         return compareByDescending<String> { modelTier(it) }
             .thenByDescending { isStableRelease(it) }
+            .thenByDescending { if (it.lowercase().contains("-lite")) 0 else 1 }
             .thenByDescending { extractVersionComponent(it, 0) }
             .thenByDescending { extractVersionComponent(it, 1) }
             .thenByDescending { extractVersionComponent(it, 2) }
-            .thenByDescending { if (it.lowercase().contains("-lite")) 0 else 1 }
             .thenByDescending { if (it.lowercase().contains("latest")) 1 else 0 }
             .thenBy { it.length }
     }
@@ -216,8 +228,10 @@ class GeminiClient {
         val lower = modelId.lowercase()
         val isGemini = lower.startsWith("gemini-")
         val isFlash = lower.contains("flash")
+        val isLite = lower.contains("lite")
         return when {
-            isGemini && isFlash -> 3
+            isGemini && isFlash && !isLite -> 4
+            isGemini && isFlash && isLite -> 3
             isFlash -> 2
             isGemini -> 1
             else -> 0
@@ -341,7 +355,8 @@ class GeminiClient {
     private fun parseSuccess(
         rawEnvelope: String,
         usedModel: String,
-        autoSwitchedFrom: String?
+        autoSwitchedFrom: String?,
+        discoveredModels: List<String>
     ): Result<GeminiCallResult> {
         val rawModelText = extractModelText(rawEnvelope)
         if (rawModelText.isBlank()) {
@@ -351,7 +366,8 @@ class GeminiClient {
             GeminiCallResult(
                 response = parseJarvisJson(rawModelText),
                 usedModel = usedModel,
-                autoSwitchedFrom = autoSwitchedFrom
+                autoSwitchedFrom = autoSwitchedFrom,
+                discoveredModels = discoveredModels
             )
         )
     }
@@ -360,7 +376,8 @@ class GeminiClient {
         return when (code) {
             400, 403 -> "API key invalid ya permission denied ($code)."
             404 -> "Model $modelId उपलब्ध नहीं मिला (404)."
-            429 -> "Rate limit hit ($code). कुछ देर बाद फिर कोशिश करें।"
+            429 -> "Model $modelId rate limit hit (429)."
+            503 -> "Model $modelId overloaded / high demand (503)."
             else -> if (apiMsg.isNotBlank()) "Gemini error ($code): $apiMsg" else "Gemini HTTP error $code"
         }
     }
@@ -422,7 +439,8 @@ class GeminiClient {
 
     companion object {
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-        private const val MAX_AUTO_RETRIES = 3
+        private const val MAX_AUTO_RETRIES = 8
+        private val FAILOVER_STATUS_CODES = setOf(404, 429, 503)
 
         private val VERSION_REGEX = Regex("gemini-(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?")
         private val EXCLUDED_KEYWORDS = listOf(
