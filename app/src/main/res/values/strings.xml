@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JARVIS</string>
+    <string name="hud_title">J.A.R.V.I.S.</string>
+    <string name="hud_subtitle_default">System online. Center core par tap karein ya \"Jarvis\" bolein.</string>
+    <string name="hud_subtitle_ready">तैयार हूँ सर। बोलने के लिए कोर पर टैप करें।</string>
+    <string name="btn_settings">SETTINGS</string>
+    <string name="btn_notes">NOTES</string>
+    <string name="status_idle">ONLINE</string>
+    <string name="status_listening">LISTENING</string>
+    <string name="status_thinking">PROCESSING</string>
+    <string name="status_speaking">SPEAKING</string>
+    <string name="status_error">ALERT</string>
+    <string name="wake_word_on">WAKE: ON</string>
+    <string name="wake_word_off">WAKE: OFF</string>
+    <string name="lang_hi">HI-IN</string>
+    <string name="lang_en">EN-IN</string>
+    <string name="battery_opt">BATTERY</string>
+
+    <string name="notif_channel_name">JARVIS Wake-Word Monitor</string>
+    <string name="notif_channel_desc">Keeps JARVIS listening for the wake word in the background.</string>
+    <string name="notif_title">JARVIS Active</string>
+    <string name="notif_text">Listening for \"Jarvis\" / \"जार्विस\"…</string>
+    <string name="notif_action_open">Open HUD</string>
+    <string name="notif_action_stop">Stop</string>
+
+    <string name="settings_title">SYSTEM SETTINGS</string>
+    <string name="settings_api_label">GEMINI API KEY (gemini-2.5-flash)</string>
+    <string name="settings_api_hint">AIza…</string>
+    <string name="settings_lang_label">SPEECH &amp; TTS LANGUAGE</string>
+    <string name="settings_wake_label">Background Wake-Word Service</string>
+    <string name="settings_wake_desc">Listens for \"Jarvis\" or \"जार्विस\" with foreground notification</string>
+    <string name="settings_battery_btn">Exempt Battery Optimization</string>
+    <string name="settings_battery_ok">Battery Optimization: Exempted</string>
+    <string name="btn_save">SAVE</string>
+    <string name="btn_cancel">CANCEL</string>
+    <string name="btn_clear">CLEAR</string>
+    <string name="btn_close">CLOSE</string>
+    <string name="btn_add">ADD</string>
+    <string name="btn_read_aloud">READ ALOUD</string>
+    <string name="notes_title">MEMORY ARCHIVE</string>
+    <string name="notes_empty">No notes saved yet. Say \"Jarvis, note save karo…\"</string>
+    <string name="notes_add_hint">Add a new note…</string>
+</resources>

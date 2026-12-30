@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.JarvisHud" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/hud_cyan</item>
+        <item name="colorPrimaryVariant">@color/hud_blue</item>
+        <item name="colorOnPrimary">@color/hud_bg</item>
+        <item name="colorSecondary">@color/hud_green</item>
+        <item name="colorOnSecondary">@color/hud_bg</item>
+        <item name="android:windowBackground">@color/hud_bg</item>
+        <item name="android:statusBarColor">@color/hud_bg</item>
+        <item name="android:navigationBarColor">@color/hud_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:textColorPrimary">@color/hud_text_primary</item>
+        <item name="android:textColorSecondary">@color/hud_text_secondary</item>
+        <item name="colorControlNormal">@color/hud_cyan_dim</item>
+        <item name="colorControlActivated">@color/hud_cyan</item>
+    </style>
+
+    <style name="Theme.JarvisHud.Dialog" parent="ThemeOverlay.MaterialComponents.Dialog.Alert">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimAmount">0.72</item>
+        <item name="colorPrimary">@color/hud_cyan</item>
+        <item name="colorAccent">@color/hud_cyan</item>
+    </style>
+</resources>

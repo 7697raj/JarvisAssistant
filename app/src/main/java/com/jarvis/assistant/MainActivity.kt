@@ -1,0 +1,801 @@
+package com.jarvis.assistant
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Dialog
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.text.method.HideReturnsTransformationMethod
+import android.text.method.PasswordTransformationMethod
+import android.view.HapticFeedbackConstants
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
+import com.jarvis.assistant.actions.ActionExecutor
+import com.jarvis.assistant.brain.GeminiClient
+import com.jarvis.assistant.data.HudState
+import com.jarvis.assistant.data.JarvisPrefs
+import com.jarvis.assistant.databinding.ActivityMainBinding
+import com.jarvis.assistant.databinding.DialogNotesBinding
+import com.jarvis.assistant.databinding.DialogSettingsBinding
+import com.jarvis.assistant.service.WakeWordService
+import com.jarvis.assistant.ui.NotesAdapter
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
+
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var prefs: JarvisPrefs
+    private lateinit var actionExecutor: ActionExecutor
+    private val geminiClient = GeminiClient()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var textToSpeech: TextToSpeech? = null
+    private var ttsReady = false
+    private var isListening = false
+    private var currentHudState = HudState.IDLE
+    private var pendingStartListeningAfterPerm = false
+    private var pendingWakeStartAfterPerm = false
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true || hasRecordAudioPermission()
+        if (micGranted) {
+            if (pendingWakeStartAfterPerm) {
+                pendingWakeStartAfterPerm = false
+                enableWakeWordService(true)
+            }
+            if (pendingStartListeningAfterPerm) {
+                pendingStartListeningAfterPerm = false
+                startVoiceListening()
+            }
+        } else {
+            pendingStartListeningAfterPerm = false
+            pendingWakeStartAfterPerm = false
+            updateHudState(HudState.ERROR, "PERM_DENIED")
+            setSubtitle("Microphone permission zaroori hai. App settings se allow karein.", null)
+        }
+        updateChips()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableWakeOverLockScreen()
+
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        configureImmersiveHud()
+
+        prefs = JarvisPrefs(this)
+        actionExecutor = ActionExecutor(this, prefs)
+        textToSpeech = TextToSpeech(this, this)
+
+        setupClicks()
+        updateNotesBadge()
+        updateChips()
+
+        // Ensure background wake-word service matches saved preference
+        if (prefs.wakeWordEnabled && hasRecordAudioPermission() && !WakeWordService.isRunning) {
+            WakeWordService.start(this)
+        }
+
+        handleIncomingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Pause background wake-word recognizer while HUD is foregrounded to avoid mic contention
+        if (WakeWordService.isRunning) {
+            WakeWordService.pause(this)
+        }
+        updateNotesBadge()
+        updateChips()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopVoiceListening(silent = true)
+        if (prefs.wakeWordEnabled && hasRecordAudioPermission()) {
+            if (WakeWordService.isRunning) {
+                WakeWordService.resume(this)
+            } else {
+                WakeWordService.start(this)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        destroySpeechRecognizer()
+        textToSpeech?.stop()
+        textToSpeech?.shutdown()
+        textToSpeech = null
+        super.onDestroy()
+    }
+
+    private fun enableWakeOverLockScreen() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun configureImmersiveHud() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        WindowInsetsControllerCompat(window, binding.root).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
+        val topPadBase = dp(14)
+        val botPadBase = dp(18)
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            binding.topBar.setPadding(
+                dp(16),
+                bars.top + topPadBase,
+                dp(16),
+                dp(10)
+            )
+            binding.bottomContainer.setPadding(
+                dp(16),
+                0,
+                dp(16),
+                bars.bottom + botPadBase
+            )
+            insets
+        }
+    }
+
+    private fun setupClicks() {
+        binding.jarvisHudView.onCoreClickListener = {
+            binding.jarvisHudView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            onCoreTapped()
+        }
+
+        binding.btnSettings.setOnClickListener { showSettingsDialog() }
+        binding.btnNotes.setOnClickListener { showNotesDialog() }
+
+        binding.chipWakeWord.setOnClickListener {
+            val next = !prefs.wakeWordEnabled
+            if (next && !hasRecordAudioPermission()) {
+                pendingWakeStartAfterPerm = true
+                requestCorePermissions()
+            } else {
+                enableWakeWordService(next)
+            }
+        }
+
+        binding.chipLanguage.setOnClickListener {
+            prefs.languageTag = if (prefs.languageTag == JarvisPrefs.LANG_HI_IN) {
+                JarvisPrefs.LANG_EN_IN
+            } else {
+                JarvisPrefs.LANG_HI_IN
+            }
+            configureTtsLanguage()
+            updateChips()
+            val label = if (prefs.languageTag == JarvisPrefs.LANG_HI_IN) "Hindi (hi-IN)" else "English (en-IN)"
+            setSubtitle("Language switched to $label.", null)
+        }
+
+        binding.chipBattery.setOnClickListener {
+            promptBatteryOptimizationExemption()
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val wakeTriggered = intent.getBooleanExtra(EXTRA_WAKE_TRIGGERED, false)
+        val initialCommand = intent.getStringExtra(EXTRA_INITIAL_COMMAND)?.trim().orEmpty()
+        if (!wakeTriggered && initialCommand.isEmpty()) return
+
+        // Clear flags so config changes don't re-fire
+        intent.removeExtra(EXTRA_WAKE_TRIGGERED)
+        intent.removeExtra(EXTRA_INITIAL_COMMAND)
+
+        binding.jarvisHudView.triggerRipple()
+        if (initialCommand.isNotEmpty()) {
+            processUserCommand(initialCommand)
+        } else {
+            mainHandler.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    if (hasRecordAudioPermission()) {
+                        startVoiceListening()
+                    } else {
+                        pendingStartListeningAfterPerm = true
+                        requestCorePermissions()
+                    }
+                }
+            }, 350L)
+        }
+    }
+
+    private fun onCoreTapped() {
+        when (currentHudState) {
+            HudState.IDLE, HudState.ERROR -> {
+                if (!hasRecordAudioPermission()) {
+                    pendingStartListeningAfterPerm = true
+                    requestCorePermissions()
+                    return
+                }
+                if (prefs.apiKey.isBlank()) {
+                    updateHudState(HudState.ERROR, "NO_API_KEY")
+                    setSubtitle("Pehle Settings mein apni Gemini API key save karein, sir.", null)
+                    showSettingsDialog()
+                    return
+                }
+                startVoiceListening()
+            }
+
+            HudState.LISTENING -> stopVoiceListening(silent = false)
+
+            HudState.SPEAKING -> {
+                textToSpeech?.stop()
+                updateHudState(HudState.IDLE, "READY")
+            }
+
+            HudState.THINKING -> {
+                // Ignore double taps while Gemini is responding
+            }
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestCorePermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CALL_PHONE
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        audioPermissionLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun startVoiceListening() {
+        if (isListening) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            updateHudState(HudState.ERROR, "NO_STT")
+            setSubtitle("Is device par SpeechRecognizer उपलब्ध नहीं है।", null)
+            return
+        }
+
+        // Release mic from wake-word service if running
+        if (WakeWordService.isRunning) {
+            WakeWordService.pause(this)
+        }
+        textToSpeech?.stop()
+
+        try {
+            destroySpeechRecognizer()
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                setRecognitionListener(hudRecognitionListener)
+            }
+
+            val lang = prefs.languageTag
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            }
+
+            isListening = true
+            updateHudState(HudState.LISTENING, lang.uppercase())
+            setSubtitle(
+                if (lang == JarvisPrefs.LANG_HI_IN) "सुन रहा हूँ सर…" else "Listening, sir…",
+                ""
+            )
+            speechRecognizer?.startListening(intent)
+        } catch (e: Exception) {
+            isListening = false
+            updateHudState(HudState.ERROR, "MIC_ERROR")
+            setSubtitle("Mic start nahi ho saka: ${e.message}", null)
+        }
+    }
+
+    private fun stopVoiceListening(silent: Boolean) {
+        if (!isListening) return
+        isListening = false
+        try {
+            if (silent) {
+                speechRecognizer?.cancel()
+            } else {
+                speechRecognizer?.stopListening()
+            }
+        } catch (_: Exception) {
+        }
+        binding.jarvisHudView.setAudioLevel(0f)
+        if (silent && currentHudState == HudState.LISTENING) {
+            updateHudState(HudState.IDLE, "IDLE")
+        }
+    }
+
+    private fun destroySpeechRecognizer() {
+        try {
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        }
+        speechRecognizer = null
+        isListening = false
+    }
+
+    private val hudRecognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            updateHudState(HudState.LISTENING, prefs.languageTag.uppercase())
+        }
+
+        override fun onBeginningOfSpeech() {}
+
+        override fun onRmsChanged(rmsdB: Float) {
+            // Android rmsdB typically ranges ~ -2 to 10 dB
+            val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+            binding.jarvisHudView.setAudioLevel(normalized)
+        }
+
+        override fun onBufferReceived(buffer: ByteArray?) {}
+
+        override fun onEndOfSpeech() {
+            isListening = false
+            binding.jarvisHudView.setAudioLevel(0f)
+        }
+
+        override fun onError(error: Int) {
+            isListening = false
+            binding.jarvisHudView.setAudioLevel(0f)
+            val message = when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH -> "आवाज़ समझ नहीं आई सर। दोबारा कोशिश करें।"
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "कुछ सुनाई नहीं दिया। कोर पर टैप करके फिर बोलें।"
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                    "नेटवर्क एरर। इंटरनेट कनेक्शन जांचें।"
+                SpeechRecognizer.ERROR_AUDIO -> "ऑडियो रिकॉर्डिंग एरर।"
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "SpeechRecognizer व्यस्त है। एक सेकंड बाद टैप करें।"
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission आवश्यक है।"
+                else -> "Speech error ($error)"
+            }
+            updateHudState(HudState.ERROR, "STT_ERR_$error")
+            setSubtitle(message, null)
+            scheduleReturnToIdle(3200L)
+        }
+
+        override fun onResults(results: Bundle?) {
+            isListening = false
+            binding.jarvisHudView.setAudioLevel(0f)
+            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+            val spokenText = matches.firstOrNull()?.trim().orEmpty()
+            if (spokenText.isEmpty()) {
+                updateHudState(HudState.IDLE, "IDLE")
+                return
+            }
+            processUserCommand(spokenText)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val partial = partialResults
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (partial.isNotEmpty()) {
+                binding.tvUserTranscript.visibility = View.VISIBLE
+                binding.tvUserTranscript.text = "YOU: $partial"
+            }
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    private fun processUserCommand(userText: String) {
+        updateHudState(HudState.THINKING, "GEMINI-2.5")
+        setSubtitle("सोच रहा हूँ सर…", "YOU: $userText")
+
+        lifecycleScope.launch {
+            val result = geminiClient.askJarvis(
+                apiKey = prefs.apiKey,
+                userText = userText,
+                savedNotesSummary = prefs.formatNotesForPrompt(),
+                languageTag = prefs.languageTag
+            )
+
+            result.onSuccess { jarvisResponse ->
+                val actionOutcome = actionExecutor.execute(jarvisResponse)
+                if (actionOutcome.notesChanged) {
+                    updateNotesBadge()
+                }
+                setSubtitle(actionOutcome.displayText, "YOU: $userText")
+                binding.tvActionTag.text = actionOutcome.statusBadge
+                speakText(actionOutcome.speechText)
+            }.onFailure { err ->
+                val msg = err.message ?: "Unknown error"
+                updateHudState(HudState.ERROR, "API_ERROR")
+                setSubtitle(msg, "YOU: $userText")
+                scheduleReturnToIdle(4500L)
+            }
+        }
+    }
+
+    // ---- TextToSpeech ----
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            ttsReady = true
+            configureTtsLanguage()
+            textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                    runOnUiThread { updateHudState(HudState.SPEAKING, binding.tvActionTag.text.toString()) }
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    runOnUiThread {
+                        if (currentHudState == HudState.SPEAKING) {
+                            updateHudState(HudState.IDLE, "READY")
+                        }
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    runOnUiThread {
+                        if (currentHudState == HudState.SPEAKING) {
+                            updateHudState(HudState.IDLE, "IDLE")
+                        }
+                    }
+                }
+            })
+        } else {
+            ttsReady = false
+        }
+    }
+
+    private fun configureTtsLanguage() {
+        val tts = textToSpeech ?: return
+        if (!ttsReady) return
+        val preferred = if (prefs.languageTag == JarvisPrefs.LANG_HI_IN) {
+            Locale("hi", "IN")
+        } else {
+            Locale("en", "IN")
+        }
+        val res = tts.setLanguage(preferred)
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            val fallback = if (preferred.language == "hi") Locale("en", "IN") else Locale("hi", "IN")
+            tts.setLanguage(fallback)
+        }
+        tts.setSpeechRate(1.0f)
+        tts.setPitch(0.96f)
+    }
+
+    private fun speakText(text: String) {
+        if (!ttsReady || text.isBlank()) {
+            updateHudState(HudState.IDLE, binding.tvActionTag.text.toString())
+            return
+        }
+        configureTtsLanguage()
+        updateHudState(HudState.SPEAKING, binding.tvActionTag.text.toString())
+        val utteranceId = "jarvis_${System.currentTimeMillis()}"
+        textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+    }
+
+    // ---- UI State helpers ----
+
+    private fun updateHudState(state: HudState, tag: String) {
+        currentHudState = state
+        binding.jarvisHudView.setState(state)
+        binding.tvActionTag.text = tag
+
+        val accentColor = when (state) {
+            HudState.IDLE -> R.color.hud_cyan
+            HudState.LISTENING -> R.color.hud_green
+            HudState.THINKING -> R.color.hud_amber
+            HudState.SPEAKING -> R.color.hud_blue
+            HudState.ERROR -> R.color.hud_red
+        }
+        val resolved = ContextCompat.getColor(this, accentColor)
+        binding.statusLed.backgroundTintList = ColorStateList.valueOf(resolved)
+        binding.tvActionTag.setTextColor(resolved)
+    }
+
+    private fun setSubtitle(jarvisText: String, userText: String?) {
+        binding.tvJarvisSubtitle.text = jarvisText
+        if (userText != null) {
+            if (userText.isBlank()) {
+                binding.tvUserTranscript.visibility = View.GONE
+            } else {
+                binding.tvUserTranscript.visibility = View.VISIBLE
+                binding.tvUserTranscript.text = userText
+            }
+        }
+    }
+
+    private fun scheduleReturnToIdle(delayMs: Long) {
+        mainHandler.postDelayed({
+            if (!isFinishing && !isDestroyed && currentHudState == HudState.ERROR) {
+                updateHudState(HudState.IDLE, "READY")
+            }
+        }, delayMs)
+    }
+
+    private fun updateNotesBadge() {
+        val count = prefs.getNotes().size
+        binding.tvNotesBadge.text = if (count > 0) "NOTES ($count)" else getString(R.string.btn_notes)
+    }
+
+    private fun updateChips() {
+        val wakeOn = prefs.wakeWordEnabled
+        binding.chipWakeWord.text = if (wakeOn) getString(R.string.wake_word_on) else getString(R.string.wake_word_off)
+        binding.chipWakeWord.setTextColor(
+            ContextCompat.getColor(this, if (wakeOn) R.color.hud_green else R.color.hud_text_secondary)
+        )
+
+        binding.chipLanguage.text =
+            if (prefs.languageTag == JarvisPrefs.LANG_HI_IN) getString(R.string.lang_hi) else getString(R.string.lang_en)
+
+        val exempted = isBatteryOptimizationIgnored()
+        binding.chipBattery.text = if (exempted) "BAT: OK" else getString(R.string.battery_opt)
+        binding.chipBattery.setTextColor(
+            ContextCompat.getColor(this, if (exempted) R.color.hud_cyan else R.color.hud_amber)
+        )
+    }
+
+    private fun enableWakeWordService(enabled: Boolean) {
+        prefs.wakeWordEnabled = enabled
+        if (enabled) {
+            if (!hasRecordAudioPermission()) {
+                pendingWakeStartAfterPerm = true
+                requestCorePermissions()
+                return
+            }
+            WakeWordService.start(this)
+            // Keep paused right now since MainActivity is visible; it resumes automatically in onPause()
+            mainHandler.postDelayed({
+                if (!isFinishing && hasWindowFocus()) WakeWordService.pause(this)
+            }, 350L)
+            Toast.makeText(
+                this,
+                "Wake-word service enabled (active in background)",
+                Toast.LENGTH_SHORT
+            ).show()
+            if (!isBatteryOptimizationIgnored()) {
+                promptBatteryOptimizationExemption()
+            }
+        } else {
+            WakeWordService.stop(this)
+            Toast.makeText(this, "Wake-word service stopped", Toast.LENGTH_SHORT).show()
+        }
+        updateChips()
+    }
+
+    private fun isBatteryOptimizationIgnored(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun promptBatteryOptimizationExemption() {
+        if (isBatteryOptimizationIgnored()) {
+            Toast.makeText(this, "Battery optimization already exempted", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(this, "Unable to open battery settings", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // ---- Dialogs ----
+
+    private fun showSettingsDialog() {
+        val dialog = Dialog(this, R.style.Theme_JarvisHud_Dialog)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val db = DialogSettingsBinding.inflate(layoutInflater)
+        dialog.setContentView(db.root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(
+                (resources.displayMetrics.widthPixels * 0.92f).toInt(),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val currentKey = prefs.apiKey
+        db.etApiKey.setText(currentKey)
+        db.tvKeyStatus.text = if (currentKey.isNotBlank()) {
+            "Saved key: ${currentKey.take(6)}•••• (${currentKey.length} chars) — Encrypted"
+        } else {
+            "No key saved yet. Enter your Google AI Studio key."
+        }
+
+        var keyVisible = false
+        db.btnToggleKeyVisibility.setOnClickListener {
+            keyVisible = !keyVisible
+            db.etApiKey.transformationMethod = if (keyVisible) {
+                HideReturnsTransformationMethod.getInstance()
+            } else {
+                PasswordTransformationMethod.getInstance()
+            }
+            db.etApiKey.setSelection(db.etApiKey.text.length)
+            db.btnToggleKeyVisibility.text = if (keyVisible) "HIDE" else "SHOW"
+        }
+
+        if (prefs.languageTag == JarvisPrefs.LANG_HI_IN) {
+            db.rbHindi.isChecked = true
+        } else {
+            db.rbEnglish.isChecked = true
+        }
+
+        db.switchWakeWord.isChecked = prefs.wakeWordEnabled
+
+        val exempted = isBatteryOptimizationIgnored()
+        db.btnBatteryOpt.text = if (exempted) {
+            getString(R.string.settings_battery_ok)
+        } else {
+            getString(R.string.settings_battery_btn)
+        }
+        db.btnBatteryOpt.setTextColor(
+            ContextCompat.getColor(this, if (exempted) R.color.hud_green else R.color.hud_amber)
+        )
+        db.btnBatteryOpt.setOnClickListener {
+            promptBatteryOptimizationExemption()
+        }
+
+        db.btnClearKey.setOnClickListener {
+            prefs.apiKey = ""
+            db.etApiKey.setText("")
+            db.tvKeyStatus.text = "API key cleared."
+            Toast.makeText(this, "API key cleared", Toast.LENGTH_SHORT).show()
+        }
+
+        db.btnCancel.setOnClickListener { dialog.dismiss() }
+
+        db.btnSave.setOnClickListener {
+            val newKey = db.etApiKey.text.toString().trim()
+            prefs.apiKey = newKey
+            prefs.languageTag = if (db.rbHindi.isChecked) JarvisPrefs.LANG_HI_IN else JarvisPrefs.LANG_EN_IN
+            configureTtsLanguage()
+
+            val wakeDesired = db.switchWakeWord.isChecked
+            if (wakeDesired != prefs.wakeWordEnabled) {
+                enableWakeWordService(wakeDesired)
+            } else {
+                updateChips()
+            }
+
+            if (newKey.isNotBlank() && currentHudState == HudState.ERROR) {
+                updateHudState(HudState.IDLE, "READY")
+                setSubtitle("Settings saved. Bolne ke liye center core par tap karein.", null)
+            }
+            Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
+            dialog.dismiss()
+        }
+
+        dialog.show()
+    }
+
+    private fun showNotesDialog() {
+        val dialog = Dialog(this, R.style.Theme_JarvisHud_Dialog)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val db = DialogNotesBinding.inflate(layoutInflater)
+        dialog.setContentView(db.root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(
+                (resources.displayMetrics.widthPixels * 0.92f).toInt(),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        lateinit var refreshNotes: () -> Unit
+        val adapter = NotesAdapter { item ->
+            prefs.deleteNote(item.id)
+            refreshNotes()
+            updateNotesBadge()
+        }
+
+        db.rvNotes.layoutManager = LinearLayoutManager(this)
+        db.rvNotes.adapter = adapter
+
+        refreshNotes = {
+            val notes = prefs.getNotes()
+            adapter.submitList(notes)
+            db.tvNotesCount.text = "${notes.size} NOTE${if (notes.size == 1) "" else "S"}"
+            db.tvEmptyNotes.visibility = if (notes.isEmpty()) View.VISIBLE else View.GONE
+            db.rvNotes.visibility = if (notes.isEmpty()) View.GONE else View.VISIBLE
+        }
+        refreshNotes()
+
+        db.btnAddNote.setOnClickListener {
+            val text = db.etNewNote.text.toString().trim()
+            if (text.isNotEmpty()) {
+                prefs.addNote(text)
+                db.etNewNote.setText("")
+                refreshNotes()
+                updateNotesBadge()
+            }
+        }
+
+        db.btnReadAloud.setOnClickListener {
+            val notes = prefs.getNotes()
+            if (notes.isEmpty()) {
+                speakText("सर, अभी कोई नोट सेव नहीं है।")
+            } else {
+                val summary = notes.take(5).mapIndexed { i, n -> "${i + 1}: ${n.text}" }.joinToString(". ")
+                speakText("आपके पास ${notes.size} नोट्स हैं। $summary")
+            }
+        }
+
+        db.btnClearNotes.setOnClickListener {
+            prefs.clearNotes()
+            refreshNotes()
+            updateNotesBadge()
+        }
+
+        db.btnCloseNotes.setOnClickListener { dialog.dismiss() }
+        dialog.show()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        const val EXTRA_WAKE_TRIGGERED = "com.jarvis.assistant.EXTRA_WAKE_TRIGGERED"
+        const val EXTRA_INITIAL_COMMAND = "com.jarvis.assistant.EXTRA_INITIAL_COMMAND"
+    }
+}
