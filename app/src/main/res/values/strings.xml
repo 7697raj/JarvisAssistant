@@ -34,6 +34,14 @@
     <string name="settings_autolisten_desc">Automatically starts listening (300ms delay) when app opens</string>
     <string name="settings_wake_label">Background Wake-Word Service</string>
     <string name="settings_wake_desc">Listens for \"Jarvis\" or \"जार्विस\" with foreground notification</string>
+    <string name="settings_voice_section">JARVIS VOICE</string>
+    <string name="settings_voice_preset">JARVIS PRESET</string>
+    <string name="settings_voice_test">TEST VOICE</string>
+    <string name="settings_sfx_label">Futuristic Chimes</string>
+    <string name="settings_sfx_desc">Subtle sci-fi tone on wake-up and processing complete</string>
+    <string name="settings_eleven_label">ELEVENLABS AI VOICE (OPTIONAL)</string>
+    <string name="settings_eleven_key_hint">xi_… (leave blank for built-in TTS)</string>
+    <string name="settings_eleven_voice_hint">JBFqnCBsd6RMkjVDRZzb</string>
     <string name="settings_battery_btn">Exempt Battery Optimization</string>
     <string name="settings_battery_ok">Battery Optimization: Exempted</string>
     <string name="btn_save">SAVE</string>

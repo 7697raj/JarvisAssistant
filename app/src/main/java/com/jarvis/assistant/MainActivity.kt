@@ -47,6 +47,10 @@ import com.jarvis.assistant.databinding.DialogNotesBinding
 import com.jarvis.assistant.databinding.DialogSettingsBinding
 import com.jarvis.assistant.service.WakeWordService
 import com.jarvis.assistant.ui.NotesAdapter
+import com.jarvis.assistant.voice.ElevenLabsClient
+import com.jarvis.assistant.voice.JarvisAudioFx
+import com.jarvis.assistant.voice.JarvisVoicePicker
+import android.widget.SeekBar
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -55,6 +59,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: JarvisPrefs
     private lateinit var actionExecutor: ActionExecutor
+    private lateinit var elevenLabsClient: ElevenLabsClient
     private val geminiClient = GeminiClient()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -67,6 +72,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var pendingWakeStartAfterPerm = false
     private var shouldAutoListenOnResume = false
     private var isModalDialogOpen = false
+    private var skipNextWakeChime = false
 
     private val autoListenRunnable = Runnable {
         if (isFinishing || isDestroyed || isModalDialogOpen) return@Runnable
@@ -74,7 +80,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (isListening || currentHudState == HudState.THINKING || currentHudState == HudState.SPEAKING) {
             return@Runnable
         }
-        startVoiceListening()
+        val playChime = !skipNextWakeChime
+        skipNextWakeChime = false
+        startVoiceListening(playChime = playChime)
     }
 
     private val audioPermissionLauncher = registerForActivityResult(
@@ -110,6 +118,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         prefs = JarvisPrefs(this)
         actionExecutor = ActionExecutor(this, prefs)
+        elevenLabsClient = ElevenLabsClient(this)
         textToSpeech = TextToSpeech(this, this)
 
         setupClicks()
@@ -166,6 +175,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         super.onPause()
         mainHandler.removeCallbacks(autoListenRunnable)
         stopVoiceListening(silent = true)
+        elevenLabsClient.stop()
         if (prefs.wakeWordEnabled && hasRecordAudioPermission()) {
             if (WakeWordService.isRunning) {
                 WakeWordService.resume(this)
@@ -178,6 +188,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         destroySpeechRecognizer()
+        elevenLabsClient.stop()
         textToSpeech?.stop()
         textToSpeech?.shutdown()
         textToSpeech = null
@@ -285,8 +296,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             mainHandler.removeCallbacks(autoListenRunnable)
             processUserCommand(initialCommand)
         } else {
-            // Wake word ALWAYS listens right away after 300ms
+            // Wake word ALWAYS listens right away after 300ms (service already played wake chime)
             shouldAutoListenOnResume = false
+            skipNextWakeChime = true
             if (hasRecordAudioPermission()) {
                 scheduleAutoListen(AUTO_LISTEN_DELAY_MS)
             } else {
@@ -317,6 +329,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             HudState.LISTENING -> stopVoiceListening(silent = false)
 
             HudState.SPEAKING -> {
+                elevenLabsClient.stop()
                 textToSpeech?.stop()
                 updateHudState(HudState.IDLE, "READY")
             }
@@ -344,7 +357,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         audioPermissionLauncher.launch(perms.toTypedArray())
     }
 
-    private fun startVoiceListening() {
+    private fun startVoiceListening(playChime: Boolean = true) {
         if (isListening) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             updateHudState(HudState.ERROR, "NO_STT")
@@ -356,7 +369,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (WakeWordService.isRunning) {
             WakeWordService.pause(this)
         }
+        elevenLabsClient.stop()
         textToSpeech?.stop()
+        if (playChime) {
+            JarvisAudioFx.playWakeChime(this)
+        }
 
         try {
             destroySpeechRecognizer()
@@ -514,6 +531,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
                 setSubtitle(actionOutcome.displayText, "YOU: $userText")
                 binding.tvActionTag.text = actionOutcome.statusBadge
+                JarvisAudioFx.playCompleteChime(this@MainActivity)
                 speakText(actionOutcome.speechText)
             }.onFailure { err ->
                 val msg = err.message ?: "Unknown error"
@@ -524,7 +542,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    // ---- TextToSpeech ----
+    // ---- JARVIS Voice (ElevenLabs optional + built-in deep male TTS fallback) ----
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
@@ -557,29 +575,120 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun configureTtsLanguage() {
+    private fun configureTtsLanguage(
+        forText: String = "",
+        overrideVoiceName: String = prefs.ttsVoiceName,
+        overridePitch: Float = prefs.ttsPitch,
+        overrideSpeed: Float = prefs.ttsSpeed
+    ) {
         val tts = textToSpeech ?: return
         if (!ttsReady) return
-        val preferred = if (prefs.languageTag == JarvisPrefs.LANG_HI_IN) {
-            Locale("hi", "IN")
+
+        val preferHindi = if (forText.isNotBlank()) {
+            JarvisVoicePicker.hasDevanagari(forText)
         } else {
-            Locale("en", "IN")
+            prefs.languageTag == JarvisPrefs.LANG_HI_IN
         }
-        val res = tts.setLanguage(preferred)
-        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-            val fallback = if (preferred.language == "hi") Locale("en", "IN") else Locale("hi", "IN")
-            tts.setLanguage(fallback)
+
+        val bestVoice = JarvisVoicePicker.pickBestVoice(tts, overrideVoiceName, preferHindi)
+        if (bestVoice != null) {
+            try {
+                tts.voice = bestVoice
+            } catch (_: Exception) {
+                // Fall back to Locale selection below
+            }
+        } else {
+            val preferred = if (preferHindi) Locale("hi", "IN") else Locale("en", "GB")
+            val res = tts.setLanguage(preferred)
+            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                val fallback = if (preferHindi) Locale("en", "IN") else Locale("en", "US")
+                tts.setLanguage(fallback)
+            }
         }
-        tts.setSpeechRate(1.0f)
-        tts.setPitch(0.96f)
+
+        tts.setPitch(overridePitch.coerceIn(0.60f, 1.30f))
+        tts.setSpeechRate(overrideSpeed.coerceIn(0.70f, 1.40f))
     }
 
-    private fun speakText(text: String) {
-        if (!ttsReady || text.isBlank()) {
+    private fun speakText(
+        text: String,
+        overrideVoiceName: String = prefs.ttsVoiceName,
+        overridePitch: Float = prefs.ttsPitch,
+        overrideSpeed: Float = prefs.ttsSpeed,
+        overrideElevenKey: String = prefs.elevenLabsApiKey,
+        overrideElevenVoiceId: String = prefs.elevenLabsVoiceId,
+        onStatus: ((String) -> Unit)? = null
+    ) {
+        if (text.isBlank()) {
             updateHudState(HudState.IDLE, binding.tvActionTag.text.toString())
             return
         }
-        configureTtsLanguage()
+
+        elevenLabsClient.stop()
+        textToSpeech?.stop()
+
+        val elevenKey = overrideElevenKey.trim()
+        if (elevenKey.isNotBlank()) {
+            val voiceId = overrideElevenVoiceId.trim().ifBlank { ElevenLabsClient.DEFAULT_VOICE_ID }
+            onStatus?.invoke("Synthesizing via ElevenLabs (eleven_flash_v2_5)…")
+            updateHudState(HudState.SPEAKING, binding.tvActionTag.text.toString())
+            lifecycleScope.launch {
+                val synth = elevenLabsClient.synthesizeToCache(
+                    apiKey = elevenKey,
+                    voiceId = voiceId,
+                    text = text,
+                    speed = overrideSpeed
+                )
+                synth.onSuccess { audioFile ->
+                    onStatus?.invoke("Playing ElevenLabs voice ($voiceId)")
+                    elevenLabsClient.playAudioFile(
+                        audioFile = audioFile,
+                        onStart = {
+                            runOnUiThread {
+                                updateHudState(HudState.SPEAKING, binding.tvActionTag.text.toString())
+                            }
+                        },
+                        onComplete = {
+                            runOnUiThread {
+                                if (currentHudState == HudState.SPEAKING) {
+                                    updateHudState(HudState.IDLE, "READY")
+                                }
+                            }
+                        },
+                        onError = {
+                            runOnUiThread {
+                                onStatus?.invoke("ElevenLabs playback failed — using built-in Jarvis TTS")
+                                speakWithAndroidTts(text, overrideVoiceName, overridePitch, overrideSpeed)
+                            }
+                        }
+                    )
+                }.onFailure { err ->
+                    onStatus?.invoke("ElevenLabs fallback (${err.message?.take(48)}) → built-in TTS")
+                    speakWithAndroidTts(text, overrideVoiceName, overridePitch, overrideSpeed)
+                }
+            }
+            return
+        }
+
+        speakWithAndroidTts(text, overrideVoiceName, overridePitch, overrideSpeed)
+    }
+
+    private fun speakWithAndroidTts(
+        text: String,
+        overrideVoiceName: String,
+        overridePitch: Float,
+        overrideSpeed: Float
+    ) {
+        if (!ttsReady) {
+            updateHudState(HudState.IDLE, binding.tvActionTag.text.toString())
+            return
+        }
+        configureTtsLanguage(
+            forText = text,
+            overrideVoiceName = overrideVoiceName,
+            overridePitch = overridePitch,
+            overrideSpeed = overrideSpeed
+        )
         updateHudState(HudState.SPEAKING, binding.tvActionTag.text.toString())
         val utteranceId = "jarvis_${System.currentTimeMillis()}"
         textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
@@ -794,6 +903,122 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         db.switchAutoListen.isChecked = prefs.autoListenOnOpen
         db.switchWakeWord.isChecked = prefs.wakeWordEnabled
+        db.switchSfx.isChecked = prefs.soundEffectsEnabled
+
+        // ---- JARVIS VOICE Controls ----
+        var selectedVoiceName = prefs.ttsVoiceName
+        var previewPitch = prefs.ttsPitch
+        var previewSpeed = prefs.ttsSpeed
+
+        fun updateVoiceButtonLabel() {
+            db.btnSelectVoice.text = if (selectedVoiceName.isBlank()) {
+                "Auto (Best Deep Male)"
+            } else {
+                selectedVoiceName
+            }
+        }
+
+        fun syncVoiceSliders() {
+            db.seekPitch.progress = (((previewPitch - 0.60f) * 100f).toInt()).coerceIn(0, 70)
+            db.tvPitchValue.text = String.format(Locale.US, "%.2fx", previewPitch)
+            db.seekSpeed.progress = (((previewSpeed - 0.70f) * 100f).toInt()).coerceIn(0, 70)
+            db.tvSpeedValue.text = String.format(Locale.US, "%.2fx", previewSpeed)
+        }
+
+        updateVoiceButtonLabel()
+        syncVoiceSliders()
+
+        db.seekPitch.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                previewPitch = 0.60f + (progress / 100f)
+                db.tvPitchValue.text = String.format(Locale.US, "%.2fx", previewPitch)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        db.seekSpeed.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                previewSpeed = 0.70f + (progress / 100f)
+                db.tvSpeedValue.text = String.format(Locale.US, "%.2fx", previewSpeed)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        db.btnSelectVoice.setOnClickListener {
+            val tts = textToSpeech
+            if (tts == null || !ttsReady) {
+                Toast.makeText(this, "TTS engine still initializing…", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            showVoicePickerDialog(tts, selectedVoiceName) { chosenName ->
+                selectedVoiceName = chosenName
+                updateVoiceButtonLabel()
+                db.tvVoiceStatus.text = if (chosenName.isBlank()) {
+                    "Auto deep male voice (en-GB male / hi-in-x-hid)"
+                } else {
+                    "Selected TTS voice: $chosenName (tap SAVE)"
+                }
+                db.tvVoiceStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.hud_cyan))
+            }
+        }
+
+        db.btnJarvisPreset.setOnClickListener {
+            selectedVoiceName = ""
+            previewPitch = JarvisPrefs.DEFAULT_TTS_PITCH
+            previewSpeed = JarvisPrefs.DEFAULT_TTS_SPEED
+            updateVoiceButtonLabel()
+            syncVoiceSliders()
+            db.tvVoiceStatus.text = "Jarvis Preset applied: 0.88x pitch • 1.02x speed • Auto deep male"
+            db.tvVoiceStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.hud_cyan))
+        }
+
+        db.etElevenKey.setText(prefs.elevenLabsApiKey)
+        db.etElevenVoiceId.setText(prefs.elevenLabsVoiceId)
+
+        var elevenKeyVisible = false
+        db.btnToggleElevenKey.setOnClickListener {
+            elevenKeyVisible = !elevenKeyVisible
+            db.etElevenKey.transformationMethod = if (elevenKeyVisible) {
+                HideReturnsTransformationMethod.getInstance()
+            } else {
+                PasswordTransformationMethod.getInstance()
+            }
+            db.etElevenKey.setSelection(db.etElevenKey.text.length)
+            db.btnToggleElevenKey.text = if (elevenKeyVisible) "HIDE" else "SHOW"
+        }
+
+        db.btnTestVoice.setOnClickListener {
+            val testLine = "At your service, sir. All systems are online."
+            val elKey = db.etElevenKey.text.toString().trim()
+            val elVoice = db.etElevenVoiceId.text.toString().trim()
+                .ifBlank { ElevenLabsClient.DEFAULT_VOICE_ID }
+            if (db.switchSfx.isChecked) {
+                JarvisAudioFx.playCompleteChime(this@MainActivity)
+            }
+            db.tvVoiceStatus.text = if (elKey.isNotBlank()) {
+                "Previewing ElevenLabs ($elVoice)…"
+            } else {
+                "Previewing built-in Jarvis TTS…"
+            }
+            db.tvVoiceStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.hud_green))
+            speakText(
+                text = testLine,
+                overrideVoiceName = selectedVoiceName,
+                overridePitch = previewPitch,
+                overrideSpeed = previewSpeed,
+                overrideElevenKey = elKey,
+                overrideElevenVoiceId = elVoice,
+                onStatus = { status ->
+                    runOnUiThread {
+                        if (dialog.isShowing) {
+                            db.tvVoiceStatus.text = status
+                        }
+                    }
+                }
+            )
+        }
 
         val exempted = isBatteryOptimizationIgnored()
         db.btnBatteryOpt.text = if (exempted) {
@@ -825,6 +1050,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             prefs.apiKey = newKey
             prefs.modelName = newModel
             prefs.autoListenOnOpen = db.switchAutoListen.isChecked
+            prefs.soundEffectsEnabled = db.switchSfx.isChecked
+            prefs.ttsVoiceName = selectedVoiceName
+            prefs.ttsPitch = previewPitch
+            prefs.ttsSpeed = previewSpeed
+            prefs.elevenLabsApiKey = db.etElevenKey.text.toString().trim()
+            prefs.elevenLabsVoiceId = db.etElevenVoiceId.text.toString().trim()
+                .ifBlank { ElevenLabsClient.DEFAULT_VOICE_ID }
             prefs.languageTag = if (db.rbHindi.isChecked) JarvisPrefs.LANG_HI_IN else JarvisPrefs.LANG_EN_IN
             configureTtsLanguage()
             updateSystemLine()
@@ -845,6 +1077,35 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         dialog.show()
+    }
+
+    private fun showVoicePickerDialog(
+        tts: TextToSpeech,
+        currentVoiceName: String,
+        onSelected: (String) -> Unit
+    ) {
+        val sortedVoices = JarvisVoicePicker.getSortedDisplayVoices(tts)
+        val labels = mutableListOf("Auto (Best Deep Male • en-GB / hi-in-x-hid)")
+        val values = mutableListOf("")
+
+        sortedVoices.forEach { voice ->
+            labels.add(JarvisVoicePicker.formatVoiceLabel(voice))
+            values.add(voice.name)
+        }
+
+        val checkedIdx = values.indexOfFirst { it.equals(currentVoiceName, ignoreCase = true) }
+            .coerceAtLeast(0)
+
+        val pickerDialog = androidx.appcompat.app.AlertDialog.Builder(this, R.style.Theme_JarvisHud_Dialog)
+            .setTitle("Select TTS Voice (${sortedVoices.size})")
+            .setSingleChoiceItems(labels.toTypedArray(), checkedIdx) { picker, which ->
+                onSelected(values[which])
+                picker.dismiss()
+            }
+            .setNegativeButton(getString(R.string.btn_cancel), null)
+            .create()
+        pickerDialog.window?.setBackgroundDrawableResource(R.drawable.bg_hud_panel)
+        pickerDialog.show()
     }
 
     private fun showModelPickerDialog(

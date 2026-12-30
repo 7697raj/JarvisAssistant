@@ -278,18 +278,7 @@ class WakeWordService : Service() {
     }
 
     private fun playActivationTone() {
-        try {
-            val toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 85)
-            toneGen.startTone(ToneGenerator.TONE_PROP_ACK, 150)
-            handler.postDelayed({
-                try {
-                    toneGen.release()
-                } catch (_: Exception) {
-                }
-            }, 300L)
-        } catch (_: Exception) {
-            // Audio stream unavailable or muted; proceed seamlessly
-        }
+        com.jarvis.assistant.voice.JarvisAudioFx.playWakeChime(this)
     }
 
     private fun launchJarvisHud(initialCommand: String) {
