@@ -573,6 +573,38 @@
             android:clickable="true"
             android:focusable="true" />
 
+        <!-- Accessibility Service button (for close_app & confirmed WhatsApp send) -->
+        <TextView
+            android:id="@+id/btnAccessibility"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:layout_marginTop="8dp"
+            android:gravity="center"
+            android:background="@drawable/bg_hud_button"
+            android:text="@string/settings_accessibility_btn"
+            android:textColor="@color/hud_amber"
+            android:textSize="12sp"
+            android:fontFamily="monospace"
+            android:letterSpacing="0.06"
+            android:clickable="true"
+            android:focusable="true" />
+
+        <!-- Floating Overlay Bubble permission button -->
+        <TextView
+            android:id="@+id/btnOverlayPerm"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:layout_marginTop="8dp"
+            android:gravity="center"
+            android:background="@drawable/bg_hud_button"
+            android:text="@string/settings_overlay_btn"
+            android:textColor="@color/hud_amber"
+            android:textSize="12sp"
+            android:fontFamily="monospace"
+            android:letterSpacing="0.06"
+            android:clickable="true"
+            android:focusable="true" />
+
         <!-- Action Buttons -->
         <LinearLayout
             android:layout_width="match_parent"

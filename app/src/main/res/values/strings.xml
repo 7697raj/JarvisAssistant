@@ -44,6 +44,12 @@
     <string name="settings_eleven_voice_hint">JBFqnCBsd6RMkjVDRZzb</string>
     <string name="settings_battery_btn">Exempt Battery Optimization</string>
     <string name="settings_battery_ok">Battery Optimization: Exempted</string>
+    <string name="settings_accessibility_btn">Enable Accessibility Service</string>
+    <string name="settings_accessibility_ok">Accessibility Service: ON</string>
+    <string name="settings_overlay_btn">Enable Floating JARVIS Bubble</string>
+    <string name="settings_overlay_ok">Floating Bubble Overlay: ON</string>
+    <string name="accessibility_service_label">JARVIS App Control</string>
+    <string name="accessibility_service_desc">Lets JARVIS close foreground apps and click WhatsApp Send ONLY after your explicit voice confirmation.</string>
     <string name="btn_save">SAVE</string>
     <string name="btn_cancel">CANCEL</string>
     <string name="btn_clear">CLEAR</string>

@@ -14,7 +14,9 @@ enum class JarvisAction(val wireName: String) {
     READ_NOTES("read_notes"),
     CALL_NUMBER("call_number"),
     OPEN_URL("open_url"),
-    OPEN_APP("open_app");
+    OPEN_APP("open_app"),
+    CLOSE_APP("close_app"),
+    PREPARE_WHATSAPP_MESSAGE("prepare_whatsapp_message");
 
     companion object {
         fun fromWire(raw: String?): JarvisAction {

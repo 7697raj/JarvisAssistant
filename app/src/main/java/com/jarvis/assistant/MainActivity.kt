@@ -73,6 +73,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var shouldAutoListenOnResume = false
     private var isModalDialogOpen = false
     private var skipNextWakeChime = false
+    private var serverDisconnectRetries = 0
+    private var activeWhatsAppHandoff = false
 
     private val autoListenRunnable = Runnable {
         if (isFinishing || isDestroyed || isModalDialogOpen) return@Runnable
@@ -83,6 +85,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val playChime = !skipNextWakeChime
         skipNextWakeChime = false
         startVoiceListening(playChime = playChime)
+    }
+
+    private val serverDisconnectRetryRunnable = Runnable {
+        if (isFinishing || isDestroyed || isModalDialogOpen || !hasWindowFocus()) return@Runnable
+        if (hasRecordAudioPermission() && !isListening) {
+            startVoiceListening(playChime = false)
+        }
     }
 
     private val audioPermissionLauncher = registerForActivityResult(
@@ -152,6 +161,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onResume() {
         super.onResume()
+        activeWhatsAppHandoff = false
+        serverDisconnectRetries = 0
         // Pause background wake-word recognizer while HUD is foregrounded to avoid mic contention
         if (WakeWordService.isRunning) {
             WakeWordService.pause(this)
@@ -174,15 +185,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onPause() {
         super.onPause()
         mainHandler.removeCallbacks(autoListenRunnable)
+        mainHandler.removeCallbacks(serverDisconnectRetryRunnable)
         stopVoiceListening(silent = true)
+        destroySpeechRecognizer()
         elevenLabsClient.stop()
-        if (prefs.wakeWordEnabled && hasRecordAudioPermission()) {
+        if (!activeWhatsAppHandoff && prefs.wakeWordEnabled && hasRecordAudioPermission()) {
             if (WakeWordService.isRunning) {
                 WakeWordService.resume(this)
             } else {
                 WakeWordService.start(this)
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        destroySpeechRecognizer()
     }
 
     override fun onDestroy() {
@@ -349,7 +367,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun requestCorePermissions() {
         val perms = mutableListOf(
             Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.CALL_PHONE
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_CONTACTS
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -432,13 +451,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private val hudRecognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+            serverDisconnectRetries = 0
             updateHudState(HudState.LISTENING, prefs.languageTag.uppercase())
         }
 
         override fun onBeginningOfSpeech() {}
 
         override fun onRmsChanged(rmsdB: Float) {
-            // Android rmsdB typically ranges ~ -2 to 10 dB
             val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
             binding.jarvisHudView.setAudioLevel(normalized)
         }
@@ -453,6 +472,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         override fun onError(error: Int) {
             isListening = false
             binding.jarvisHudView.setAudioLevel(0f)
+
+            // Fix STT_ERR_11 (ERROR_SERVER_DISCONNECTED): destroy cleanly and recreate after 400ms
+            if (error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED) {
+                destroySpeechRecognizer()
+                if (serverDisconnectRetries < 2 && !isFinishing && !isDestroyed && !isModalDialogOpen) {
+                    serverDisconnectRetries++
+                    updateHudState(HudState.THINKING, "RECONNECTING")
+                    setSubtitle("Speech service reconnect ho rahi hai…", null)
+                    mainHandler.removeCallbacks(serverDisconnectRetryRunnable)
+                    mainHandler.postDelayed(serverDisconnectRetryRunnable, 400L)
+                    return
+                }
+            } else if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                destroySpeechRecognizer()
+            }
+
             val message = when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH -> "आवाज़ समझ नहीं आई सर। दोबारा कोशिश करें।"
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "कुछ सुनाई नहीं दिया। कोर पर टैप करके फिर बोलें।"
@@ -461,6 +496,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 SpeechRecognizer.ERROR_AUDIO -> "ऑडियो रिकॉर्डिंग एरर।"
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "SpeechRecognizer व्यस्त है। एक सेकंड बाद टैप करें।"
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission आवश्यक है।"
+                SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "Speech service disconnect हो गई। दोबारा टैप करें।"
                 else -> "Speech error ($error)"
             }
             updateHudState(HudState.ERROR, "STT_ERR_$error")
@@ -470,6 +506,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         override fun onResults(results: Bundle?) {
             isListening = false
+            serverDisconnectRetries = 0
             binding.jarvisHudView.setAudioLevel(0f)
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
             val spokenText = matches.firstOrNull()?.trim().orEmpty()
@@ -531,8 +568,36 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
                 setSubtitle(actionOutcome.displayText, "YOU: $userText")
                 binding.tvActionTag.text = actionOutcome.statusBadge
-                JarvisAudioFx.playCompleteChime(this@MainActivity)
-                speakText(actionOutcome.speechText)
+
+                // Release Activity microphone immediately when launching another app
+                if (actionOutcome.handsOffToExternalApp) {
+                    mainHandler.removeCallbacks(autoListenRunnable)
+                    mainHandler.removeCallbacks(serverDisconnectRetryRunnable)
+                    destroySpeechRecognizer()
+
+                    val waPending = actionOutcome.pendingWhatsApp
+                    if (waPending != null) {
+                        activeWhatsAppHandoff = true
+                        WakeWordService.startWhatsAppConfirmation(
+                            this@MainActivity,
+                            waPending.recipientName,
+                            waPending.messageText
+                        )
+                    } else if (prefs.wakeWordEnabled && hasRecordAudioPermission()) {
+                        if (WakeWordService.isRunning) {
+                            WakeWordService.resume(this@MainActivity)
+                        } else {
+                            WakeWordService.start(this@MainActivity)
+                        }
+                    }
+                }
+
+                if (!actionOutcome.suppressLocalSpeech && actionOutcome.speechText.isNotBlank()) {
+                    JarvisAudioFx.playCompleteChime(this@MainActivity)
+                    speakText(actionOutcome.speechText)
+                } else {
+                    updateHudState(HudState.IDLE, actionOutcome.statusBadge)
+                }
             }.onFailure { err ->
                 val msg = err.message ?: "Unknown error"
                 updateHudState(HudState.ERROR, "API_ERROR")
@@ -1031,6 +1096,53 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         )
         db.btnBatteryOpt.setOnClickListener {
             promptBatteryOptimizationExemption()
+        }
+
+        // Accessibility Service status & settings shortcut
+        val accEnabled = com.jarvis.assistant.service.JarvisAccessibilityService.isEnabled
+        db.btnAccessibility.text = if (accEnabled) {
+            getString(R.string.settings_accessibility_ok)
+        } else {
+            getString(R.string.settings_accessibility_btn)
+        }
+        db.btnAccessibility.setTextColor(
+            ContextCompat.getColor(this, if (accEnabled) R.color.hud_green else R.color.hud_amber)
+        )
+        db.btnAccessibility.setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                Toast.makeText(
+                    this,
+                    "Find & enable \"JARVIS App Control\"",
+                    Toast.LENGTH_LONG
+                ).show()
+            } catch (_: Exception) {
+                Toast.makeText(this, "Unable to open Accessibility settings", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        // Floating Overlay Bubble permission status & shortcut
+        val overlayGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+        db.btnOverlayPerm.text = if (overlayGranted) {
+            getString(R.string.settings_overlay_ok)
+        } else {
+            getString(R.string.settings_overlay_btn)
+        }
+        db.btnOverlayPerm.setTextColor(
+            ContextCompat.getColor(this, if (overlayGranted) R.color.hud_green else R.color.hud_amber)
+        )
+        db.btnOverlayPerm.setOnClickListener {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                try {
+                    val overlayIntent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                    startActivity(overlayIntent)
+                } catch (_: Exception) {
+                    Toast.makeText(this, "Unable to open Overlay settings", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
 
         db.btnClearKey.setOnClickListener {

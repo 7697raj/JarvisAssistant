@@ -79,7 +79,7 @@ class GeminiClient {
             }
         }
 
-        val firstCode = (firstAttempt as HttpCallOutcome.HttpError).code
+        val firstCode = firstAttempt.code
         val firstErrMsg = formatHttpError(initialModel, firstCode, firstAttempt.apiMessage)
 
         // 2) Active model hit 503 / 429 / 404 -> discover available Gemini Flash/Lite models and fail over.
@@ -312,13 +312,15 @@ class GeminiClient {
                Address the user warmly as "सर" when natural. If a technical name, URL, or app name is needed, keep it simple.
             2. You MUST return STRICT, VALID JSON ONLY — no markdown fences, no commentary outside JSON.
             3. Use this exact JSON schema:
-               {"reply": "...", "action": "none" | "save_note" | "read_notes" | "call_number" | "open_url" | "open_app", "data": "..."}
+               {"reply": "...", "action": "none" | "save_note" | "read_notes" | "call_number" | "open_url" | "open_app" | "close_app" | "prepare_whatsapp_message", "data": "..."}
             4. Action guidelines:
                - "save_note": when the user asks to save/remember a note. Put the clean note text in "data".
                - "read_notes": when the user asks to read/list saved notes. Set "data" to "".
                - "call_number": when the user asks to call a phone number. Put only digits/+ in "data". If no number was given, set action to "none" and ask for the number.
                - "open_url": when the user asks to open a website/URL. Put the full https:// URL in "data".
                - "open_app": when the user asks to open an installed app (e.g., YouTube, WhatsApp, Chrome, Camera, Settings, Maps, Calculator). Put the app name or Android package name in "data".
+               - "close_app": when the user asks to close/exit the current app or go home (e.g., "WhatsApp बंद करो", "close app", "app band karo"). Put the app name or "" in "data".
+               - "prepare_whatsapp_message": when the user asks to send a WhatsApp message to someone. Put JSON object {"recipient_name": "...", "message_text": "..."} in "data". Never say the message has already been sent; the app will ask the user for voice confirmation first.
                - "none": for normal questions, conversations, math, time, or when answering from saved notes directly. Set "data" to "".
         """.trimIndent()
     }
@@ -427,7 +429,12 @@ class GeminiClient {
                 val obj = JSONObject(jsonSlice)
                 val reply = obj.optString("reply", "").ifBlank { "जी सर।" }
                 val action = JarvisAction.fromWire(obj.optString("action", "none"))
-                val data = obj.optString("data", "").trim()
+                val data = when (val rawData = obj.opt("data")) {
+                    is JSONObject -> rawData.toString()
+                    is String -> rawData.trim()
+                    null, JSONObject.NULL -> ""
+                    else -> rawData.toString().trim()
+                }
                 JarvisResponse(reply = reply, action = action, data = data)
             } catch (_: Exception) {
                 JarvisResponse(reply = cleaned, action = JarvisAction.NONE, data = "")
