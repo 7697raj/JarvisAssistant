@@ -13,7 +13,7 @@ Native Android (Kotlin + Gradle) Iron Man inspired voice assistant powered by **
 - **CI Build Workflow**: Includes `.github/workflows/build.yml` to build and upload `app-debug.apk` on GitHub Actions.
 
 ## Quick Setup
-1. Download `app-debug.apk` from the **Releases** page and install it on your Android device (Android 8.0 / API 26+).
+1. **[Download app-debug.apk](https://github.com/7697raj/JarvisAssistant/raw/main/releases/app-debug.apk)** (`6.6 MB`) and install it on your Android device (Android 8.0 / API 26+).
 2. Open **SETTINGS**, enter your Google AI Studio Gemini API key, and tap **SAVE**.
 3. Grant microphone (and notification/phone) permissions when prompted.
 4. Tap the center Arc Reactor core to speak, or enable **WAKE: ON** and tap **BATTERY** to allow background wake-word listening.
